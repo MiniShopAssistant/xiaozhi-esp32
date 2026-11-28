@@ -179,6 +179,8 @@ private:
     static constexpr StatePalette kPaletteClosed = {0x263238, 0x1C252A, 0x37474F, 0xB0BEC5};
     static constexpr StatePalette kPaletteListening = {0x1B5E20, 0x124116, 0x2E7D32, 0xA5D6A7};
     static constexpr StatePalette kPaletteProcessing = {0xE65100, 0xBF360C, 0xF57C00, 0xFFE0B2};
+    static constexpr StatePalette kPaletteOpenOrder = {0x0D47A1, 0x082E6B, 0x1976D2, 0xBBDEFB};
+    static constexpr StatePalette kPaletteAsking = {0x4A148C, 0x311B92, 0x6A1B9A, 0xE1BEE7};
     static constexpr StatePalette kPaletteAwaitingOk = {0x0D47A1, 0x082E6B, 0x1976D2, 0xBBDEFB};
     static constexpr StatePalette kPaletteOffline = {0x546E7A, 0x455A64, 0x607D8B, 0xCFD8DC};
 
@@ -200,6 +202,8 @@ public:
         kClosed,
         kListening,
         kProcessing,
+        kOpenOrder,
+        kAsking,
         kAwaitingOk,
     };
 
@@ -361,11 +365,17 @@ public:
         DisplayLockGuard lock(this);
         StopCountdownTimer();
 
-        StatusState mapped = StatusState::kClosed;
-        if (state == "listening") {
+        StatusState mapped = StatusState::kListening;
+        if (state == "closed") {
+            mapped = StatusState::kClosed;
+        } else if (state == "listening") {
             mapped = StatusState::kListening;
         } else if (state == "processing") {
             mapped = StatusState::kProcessing;
+        } else if (state == "open_order") {
+            mapped = StatusState::kOpenOrder;
+        } else if (state == "asking") {
+            mapped = StatusState::kAsking;
         } else if (state == "awaiting_ok") {
             mapped = StatusState::kAwaitingOk;
         }
@@ -376,6 +386,10 @@ public:
         if (mapped == StatusState::kClosed) {
             heard_text_.clear();
             reply_text_.clear();
+        } else if (mapped == StatusState::kAsking) {
+            if (!IsFallbackStatusText(text)) {
+                reply_text_ = SanitizeForViFont(text);
+            }
         } else {
             const std::string next_heard =
                 IsFallbackStatusText(text) ? std::string() : SanitizeForViFont(text);
@@ -390,7 +404,8 @@ public:
             heard_text_ = next_heard;
         }
 
-        if (mapped == StatusState::kAwaitingOk && countdown_s > 0) {
+        if ((mapped == StatusState::kOpenOrder || mapped == StatusState::kAwaitingOk) &&
+            countdown_s > 0) {
             countdown_remaining_ = countdown_s;
             countdown_active_ = true;
             countdown_timer_ = lv_timer_create(CountdownTimerCb, kCountdownIntervalMs, this);
@@ -523,10 +538,14 @@ private:
         static constexpr const char* kFallbackTexts[] = {
             "Đang nghe…",
             "Đang xử lý…",
+            "Đang nhận đơn…",
+            "Hỏi lại…",
             "Chờ xác nhận…",
             "Đã đóng phiên",
             "Đang nghe...",
             "Đang xử lý...",
+            "Đang nhận đơn...",
+            "Hỏi lại...",
             "Chờ xác nhận...",
         };
         for (const char* fallback : kFallbackTexts) {
@@ -746,13 +765,34 @@ private:
 
     // Caller must hold the display lock.
     void UpdateCountdownLabel() {
-        if (countdown_label_ == nullptr) {
-            return;
-        }
         int sec = countdown_remaining_;
         if (sec < 0) {
             sec = 0;
-        } else if (sec > 99) {
+        } else if (sec > 120) {
+            sec = 120;
+        }
+        if (status_state_ == StatusState::kOpenOrder) {
+            if (state_label_ == nullptr) {
+                return;
+            }
+            if (countdown_active_ && sec > 0) {
+                char buf[40];
+                std::snprintf(buf, sizeof(buf), "Tự chốt sau %d giây", sec);
+                lv_label_set_text(state_label_, buf);
+                lv_obj_set_style_text_color(
+                    state_label_,
+                    lv_color_hex(sec <= kCountdownUrgentThreshold ? kColorUrgentYellow : kColorWhite),
+                    0);
+            } else {
+                lv_label_set_text(state_label_, "Đang nhận đơn");
+                lv_obj_set_style_text_color(state_label_, lv_color_hex(kColorWhite), 0);
+            }
+            return;
+        }
+        if (countdown_label_ == nullptr) {
+            return;
+        }
+        if (sec > 99) {
             sec = 99;
         }
         char buf[8];
@@ -785,6 +825,12 @@ private:
                 case StatusState::kProcessing:
                     pal = kPaletteProcessing;
                     break;
+                case StatusState::kOpenOrder:
+                    pal = kPaletteOpenOrder;
+                    break;
+                case StatusState::kAsking:
+                    pal = kPaletteAsking;
+                    break;
                 case StatusState::kAwaitingOk:
                     pal = kPaletteAwaitingOk;
                     break;
@@ -810,6 +856,7 @@ private:
         lv_obj_set_style_border_color(heard_bubble_, lv_color_hex(pal.sep), 0);
 
         // Top bar state icon, state word, and countdown
+        lv_obj_set_style_text_color(state_label_, lv_color_hex(kColorWhite), 0);
         if (show_offline) {
             SetIconVisibility(false, false, false, false, true);
             lv_label_set_text(state_label_, "Mất kết nối, đang thử lại");
@@ -824,6 +871,20 @@ private:
                 case StatusState::kProcessing:
                     SetIconVisibility(false, false, true, false, false);
                     lv_label_set_text(state_label_, "Đang xử lý");
+                    SetCountdownVisible(false);
+                    break;
+                case StatusState::kOpenOrder:
+                    SetIconVisibility(false, false, false, true, false);
+                    SetCountdownVisible(false);
+                    if (countdown_active_ && countdown_remaining_ > 0) {
+                        UpdateCountdownLabel();
+                    } else {
+                        lv_label_set_text(state_label_, "Đang nhận đơn");
+                    }
+                    break;
+                case StatusState::kAsking:
+                    SetIconVisibility(false, false, false, true, false);
+                    lv_label_set_text(state_label_, "Hỏi lại");
                     SetCountdownVisible(false);
                     break;
                 case StatusState::kAwaitingOk:
@@ -892,7 +953,9 @@ private:
         }
         self->UpdateCountdownLabel();
         if (self->countdown_remaining_ <= 0) {
+            self->countdown_active_ = false;
             self->StopCountdownTimer();
+            self->UpdateCountdownLabel();
         }
     }
 

@@ -20,11 +20,11 @@ constexpr char kTag[] = "BanBanhMiTools";
 constexpr size_t kMaxScreenTextBytes = 200;
 constexpr size_t kMaxStatusTextChars = 40;
 constexpr size_t kMaxStatusTextBytes = 160;
-constexpr int kMaxCountdownSec = 30;
+constexpr int kMaxCountdownSec = 120;
 
 bool IsAllowedStatusState(std::string_view state) {
-    return state == "listening" || state == "processing" || state == "awaiting_ok" ||
-           state == "closed";
+    // Unknown states are accepted and rendered as `listening` by Es3c28pDisplay (spec 012 R10).
+    return !state.empty();
 }
 
 size_t CountUtf8Chars(std::string_view text) {
@@ -51,6 +51,8 @@ const PhraseEntry* FindPhrase(std::string_view id) {
         {"too_long", Lang::Sounds::OGG_PHRASE_TOO_LONG},
         {"not_ready", Lang::Sounds::OGG_PHRASE_NOT_READY},
         {"tts_fail", Lang::Sounds::OGG_PHRASE_TTS_FAIL},
+        {"ack", Lang::Sounds::OGG_POPUP},
+        {"hold", Lang::Sounds::OGG_EXCLAMATION},
     };
     for (const auto& entry : kPhrases) {
         if (id == entry.id) {
@@ -80,7 +82,7 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
     mcp_server.AddTool(
         "self.audio.play_phrase",
         "Play a short embedded Vietnamese audio phrase by id. "
-        "Allowed ids: listening, not_heard, offline, quota, too_long, not_ready, tts_fail.",
+        "Allowed ids: listening, not_heard, offline, quota, too_long, not_ready, tts_fail, ack, hold.",
         PropertyList({Property("id", kPropertyTypeString)}),
         [](const PropertyList& properties) -> ToolResult {
             const auto& id = properties["id"].value<std::string>();
@@ -118,10 +120,12 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
     mcp_server.AddTool(
         "self.screen.show_status",
         "Update the landscape status screen for a voice listening session. "
-        "Allowed state values: listening, processing, awaiting_ok, closed. "
-        "text must be UTF-8, up to 40 characters (160 bytes), shown in the heard-text area. "
-        "Optional countdown_s (0..30, default 0) runs a local 1 s countdown on screen when "
-        "state is 'awaiting_ok'; any new show_status call or state change cancels the timer.",
+        "Known state values: listening, processing, open_order, asking, awaiting_ok, closed "
+        "(unknown states render as listening). "
+        "text must be UTF-8, up to 40 characters (160 bytes), shown in the heard-text area "
+        "(or reply bubble when state is 'asking'). "
+        "Optional countdown_s (0..120, default 0) runs a local 1 s countdown on screen when "
+        "state is 'open_order' or 'awaiting_ok'; any new show_status call or state change cancels the timer.",
         PropertyList({Property("state", kPropertyTypeString),
                       Property("text", kPropertyTypeString, std::string(""))
                           .SetMaxLength(kMaxStatusTextBytes),
@@ -140,7 +144,7 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
             }
             const int countdown_s = properties["countdown_s"].value<int>();
             if (countdown_s < 0 || countdown_s > kMaxCountdownSec) {
-                return std::unexpected("countdown_s out of range (0..30)");
+                return std::unexpected("countdown_s out of range (0..120)");
             }
             if (display == nullptr && !on_status) {
                 return std::unexpected("display not available");

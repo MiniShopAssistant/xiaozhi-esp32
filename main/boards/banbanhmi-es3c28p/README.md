@@ -18,9 +18,11 @@ Mỗi trạng thái kết hợp đồng thời **màu nền, biểu tượng và
 | Trạng thái (`state`) | Màu nền | Thanh trên (biểu tượng + chữ) | Bộ đếm ngược |
 | --- | --- | --- | --- |
 | `closed` | Xám đen (`#263238`) | Vòng rỗng + `Đã đóng` | Ẩn (xoá cả 2 bong bóng) |
-| `listening` | Xanh lá (`#1B5E20`) | Chấm sáng trong hào quang + `Đang nghe` | Ẩn |
+| `listening` | Xanh lá (`#1B5E20`) | Chấm sáng trong hào quang + `Đang nghe` | Ẩn (mọi state lạ cũng hiển thị như `listening`) |
 | `processing` | Cam (`#E65100`) | Ba chấm ngang + `Đang xử lý` | Ẩn (thêm `...` sau câu nghe) |
-| `awaiting_ok` | Xanh dương (`#0D47A1`) | Vòng tròn có chấm giữa + `Chờ ok` | `<countdown_s> giây` ở thanh trên |
+| `open_order` | Xanh dương (`#0D47A1`) | Vòng tròn có chấm giữa + `Đang nhận đơn` | `Tự chốt sau <N> giây` ở thanh trên (tô vàng khi `<= 3 giây`) |
+| `asking` | Tím (`#4A148C`) | Vòng tròn có chấm giữa + `Hỏi lại` | Ẩn (bong bóng "máy nói" trên cùng hiện câu hỏi) |
+| `awaiting_ok` (cũ) | Xanh dương (`#0D47A1`) | Vòng tròn có chấm giữa + `Chờ ok` | `<countdown_s> giây` ở thanh trên |
 | Mất kết nối (offline) | Xám (`#546E7A`) | Vòng `!` + `Mất kết nối, đang thử lại` | Ẩn |
 
 ## Sơ đồ chân (GPIO)
@@ -47,7 +49,7 @@ Lệnh trên bật wake word AFE `"Hi,Lily"` (`wn9_hilili_tts`), gửi dữ li�
 
 ## Công cụ MCP trên thiết bị
 
-- `self.audio.play_phrase`: Phát âm thanh thông báo tiếng Việt ngắn được nhúng sẵn theo tham số chuỗi `id`. Các giá trị `id` hợp lệ:
+- `self.audio.play_phrase`: Phát âm thanh thông báo ngắn được nhúng sẵn theo tham số chuỗi `id`. Các giá trị `id` hợp lệ:
   - `listening`
   - `not_heard`
   - `offline`
@@ -55,6 +57,8 @@ Lệnh trên bật wake word AFE `"Hi,Lily"` (`wn9_hilili_tts`), gửi dữ li�
   - `too_long`
   - `not_ready`
   - `tts_fail`
+  - `ack` (âm "tít" ngắn `Lang::Sounds::OGG_POPUP`)
+  - `hold` (âm cảnh báo `Lang::Sounds::OGG_EXCLAMATION`)
 - `self.screen.show_text`: Hiển thị văn bản UTF-8 (tối đa 200 byte) ở bong bóng trả lời trên cùng theo tham số chuỗi `text` (tối đa 3 dòng `kViFont20`, tràn sẽ rút gọn bằng dấu `...`; truyền chuỗi rỗng để xóa).
-- `self.screen.show_status`: Cập nhật màn hình trạng thái phiên nghe theo các tham số `state` (`listening` | `processing` | `awaiting_ok` | `closed`), `text` (UTF-8, tối đa 40 ký tự / 160 byte, hiển thị ở bong bóng câu người bán bên dưới), và `countdown_s` (số nguyên tuỳ chọn `0..30`, mặc định `0`). Khi `state = "awaiting_ok"` và `countdown_s > 0`, board chạy bộ đếm ngược cục bộ mỗi 1 giây trên thanh trên cùng; mọi lệnh `show_status` mới hoặc thay đổi trạng thái sẽ huỷ bộ đếm.
+- `self.screen.show_status`: Cập nhật màn hình trạng thái phiên nghe theo các tham số `state` (`listening` | `processing` | `open_order` | `asking` | `awaiting_ok` | `closed`; state lạ hiển thị như `listening`), `text` (UTF-8, tối đa 40 ký tự / 160 byte; hiển thị ở bong bóng câu người bán bên dưới, riêng `asking` hiển thị ở bong bóng "máy nói" trên cùng), và `countdown_s` (số nguyên tuỳ chọn `0..120`, mặc định `0`). Khi `state = "open_order"` và `countdown_s > 0`, board đếm ngược `"Tự chốt sau N giây"` mỗi 1 giây trên thanh trên cùng; mọi lệnh `show_status` mới hoặc thay đổi trạng thái sẽ huỷ bộ đếm.
 - `self.session.close`: Đưa thiết bị từ trạng thái đang nghe/đang nói về trạng thái nghỉ (`idle`) mà không đóng kênh WebSocket, tự động tắt xử lý giọng nói và bật lại nhận diện wake word.
