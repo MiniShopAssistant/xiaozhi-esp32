@@ -477,6 +477,17 @@ PrintOutcome ExecutePrintJob(const WorkItem& job, uint8_t* frame_buf) {
         return finish(false, "download_failed", 0);
     }
 
+    // Connect to the printer first: an unreachable printer (the common failure) then costs no
+    // download and no server-side render.
+    TcpConnectError connect_err = TcpConnectError::kNone;
+    SocketGuard sock(
+        TcpConnectWithTimeout(job.host, job.port, kTcpConnectTimeoutMs, connect_err));
+    if (sock.get() < 0) {
+        ESP_LOGW(kTag, "job=%s TCP connect failed host=%s port=%d err=%s", job.id.c_str(),
+                 job.host.c_str(), job.port, TcpConnectErrorCode(connect_err));
+        return finish(false, "connect_failed", 0);
+    }
+
     auto* network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         ESP_LOGW(kTag, "job=%s network unavailable", job.id.c_str());
@@ -518,14 +529,9 @@ PrintOutcome ExecutePrintJob(const WorkItem& job, uint8_t* frame_buf) {
     }
 
     const uint16_t frame_count = ReadLe16(header + 6);
-
-    TcpConnectError connect_err = TcpConnectError::kNone;
-    SocketGuard sock(
-        TcpConnectWithTimeout(job.host, job.port, kTcpConnectTimeoutMs, connect_err));
-    if (sock.get() < 0) {
-        ESP_LOGW(kTag, "job=%s TCP connect failed host=%s port=%d err=%s", job.id.c_str(),
-                 job.host.c_str(), job.port, TcpConnectErrorCode(connect_err));
-        return finish(false, "connect_failed", 0);
+    if (frame_count == 0) {
+        ESP_LOGW(kTag, "job=%s empty BBP1 stream", job.id.c_str());
+        return finish(false, "bad_stream", 0);
     }
 
     size_t total_bytes = 0;
