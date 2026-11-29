@@ -5,6 +5,7 @@
 #include "device_state.h"
 #include "display/display.h"
 #include "mcp_server.h"
+#include "printer_bridge.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -189,4 +190,6 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
             });
             return true;
         });
+
+    StartPrinterBridge();
 }
