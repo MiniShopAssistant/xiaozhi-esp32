@@ -6,7 +6,6 @@
 #include "display/display.h"
 #include "mcp_server.h"
 #include "printer_bridge.h"
-#include "printer_bridge.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -80,7 +79,6 @@ bool PlayBoardPhrase(const char* id) {
 
 void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
     auto& mcp_server = McpServer::GetInstance();
-    RegisterPrinterBridgeTools();
 
     mcp_server.AddTool(
         "self.audio.play_phrase",
@@ -192,4 +190,6 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
             });
             return true;
         });
+
+    StartPrinterBridge();
 }

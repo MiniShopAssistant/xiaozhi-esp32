@@ -6,13 +6,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <netdb.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <wifi_manager.h>
 
 #include <algorithm>
 #include <array>
@@ -22,16 +22,16 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "application.h"
 #include "board.h"
 #include "cjson_utils.h"
-#include "mcp_server.h"
+#include "settings.h"
+#include "system_info.h"
 
 namespace {
 
@@ -40,43 +40,93 @@ constexpr char kTag[] = "PrinterBridge";
 // Priority strictly below all audio tasks (opus_codec=2, audio_output=4, audio_input=8).
 constexpr UBaseType_t kPrinterTaskPriority = tskIDLE_PRIORITY + 1;
 constexpr uint32_t kPrinterTaskStackBytes = 8192;
-constexpr UBaseType_t kWorkQueueLength = 1;
 
+constexpr uint32_t kPollIntervalMs = 1000;
+constexpr uint32_t kErrorBackoffMs = 5000;
+constexpr uint32_t kAuthBackoffMs = 30000;
+
+constexpr int kPollHttpTimeoutMs = 5000;
+constexpr int kDownloadHttpTimeoutMs = 10000;
+constexpr int kTcpConnectTimeoutMs = 2000;
+constexpr int kTcpSendTimeoutMs = 5000;
+
+constexpr size_t kMaxPollResponseBytes = 2048;
 constexpr size_t kBbp1HeaderBytes = 8;
 constexpr size_t kBbp1FrameHeaderBytes = 4;
 constexpr size_t kMaxFrameBytes = 4096;
 constexpr size_t kTcpWriteChunkBytes = 1024;
 constexpr uint8_t kBbp1Version = 1;
 
-constexpr int kHttpTimeoutMs = 10000;
-constexpr int kTcpConnectTimeoutMs = 2000;
-constexpr int kTcpSendTimeoutMs = 5000;
-
-constexpr size_t kJobHistoryCapacity = 20;
-constexpr size_t kMaxJobIdBytes = 64;
+constexpr size_t kPrintedHistoryCapacity = 20;
+constexpr size_t kMaxIdBytes = 64;
 constexpr size_t kMaxUrlBytes = 512;
 constexpr size_t kMaxHostBytes = 255;
-
-constexpr char kPrintResultMethod[] = "notifications/banbanhmi/print_result";
-constexpr char kPrinterCheckMethod[] = "notifications/banbanhmi/printer_check";
 
 enum class WorkKind {
     kPrintJob,
     kCheckPrinter,
 };
 
-struct WorkItem {
+struct PollJob {
     WorkKind kind = WorkKind::kPrintJob;
-    std::string id;  // job_id for kPrintJob, request_id for kCheckPrinter
-    std::string url;
+    std::string id;   // jobId for kPrintJob, requestId for kCheckPrinter
+    std::string url;  // download URL for kPrintJob (contains single-use token; never log)
     std::string host;
     int port = 0;
 };
 
-struct JobRecord {
+struct ServerConfig {
+    std::string http_base;
+    std::string auth_header;  // contains Bearer token; never log
+    std::string device_id;
+    std::string client_id;
+};
+
+struct PendingResult {
+    std::string path;   // e.g. /xiaozhi/print/<jobId>/result
+    std::string body;   // JSON payload
+    std::string label;  // safe log identifier (no url/token)
+};
+
+struct PrintedRecord {
     std::string job_id;
-    bool printed = false;
-    std::string error_code;
+    size_t bytes_written = 0;
+    uint32_t elapsed_ms = 0;
+};
+
+class PrintedHistory {
+public:
+    const PrintedRecord* Find(std::string_view job_id) const {
+        for (size_t i = 0; i < count_; ++i) {
+            if (records_[i].job_id == job_id) {
+                return &records_[i];
+            }
+        }
+        return nullptr;
+    }
+
+    void Record(const std::string& job_id, size_t bytes_written, uint32_t elapsed_ms) {
+        for (size_t i = 0; i < count_; ++i) {
+            if (records_[i].job_id == job_id) {
+                records_[i].bytes_written = bytes_written;
+                records_[i].elapsed_ms = elapsed_ms;
+                return;
+            }
+        }
+        PrintedRecord& slot = records_[head_];
+        slot.job_id = job_id;
+        slot.bytes_written = bytes_written;
+        slot.elapsed_ms = elapsed_ms;
+        head_ = (head_ + 1) % kPrintedHistoryCapacity;
+        if (count_ < kPrintedHistoryCapacity) {
+            ++count_;
+        }
+    }
+
+private:
+    std::array<PrintedRecord, kPrintedHistoryCapacity> records_{};
+    size_t head_ = 0;
+    size_t count_ = 0;
 };
 
 enum class ReadStatus {
@@ -92,29 +142,26 @@ enum class TcpConnectError {
     kRefused,
 };
 
+enum class PollStatus {
+    kJob,
+    kNoWork,
+    kUnauthorized,
+    kError,
+};
+
+enum class PostStatus {
+    kOk,
+    kUnauthorized,
+    kRejected,
+    kError,
+};
+
 struct PrintOutcome {
     bool printed = false;
     const char* error_code = nullptr;
     size_t bytes_written = 0;
     uint32_t elapsed_ms = 0;
 };
-
-struct BridgeState {
-    std::mutex mutex;
-    QueueHandle_t queue = nullptr;
-    TaskHandle_t task = nullptr;
-    bool busy = false;
-    std::string active_job_id;
-    uint32_t next_check_seq = 0;
-    std::array<JobRecord, kJobHistoryCapacity> history{};
-    size_t history_head = 0;
-    size_t history_count = 0;
-};
-
-BridgeState& GetState() {
-    static BridgeState state;
-    return state;
-}
 
 class SocketGuard {
 public:
@@ -162,6 +209,28 @@ uint16_t ReadLe16(const uint8_t* data) {
     return static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
 }
 
+bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsValidId(std::string_view id) {
+    if (id.empty() || id.size() > kMaxIdBytes) {
+        return false;
+    }
+    return std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+    });
+}
+
 bool IsValidHost(std::string_view host) {
     if (host.empty() || host.size() > kMaxHostBytes) {
         return false;
@@ -176,9 +245,9 @@ bool IsValidHttpUrl(std::string_view url) {
         return false;
     }
     size_t scheme_len = 0;
-    if (url.starts_with("http://")) {
+    if (StartsWithIgnoreCase(url, "http://")) {
         scheme_len = 7;
-    } else if (url.starts_with("https://")) {
+    } else if (StartsWithIgnoreCase(url, "https://")) {
         scheme_len = 8;
     } else {
         return false;
@@ -190,6 +259,89 @@ bool IsValidHttpUrl(std::string_view url) {
     return std::none_of(url.begin(), url.end(), [](unsigned char c) {
         return std::isspace(c) || std::iscntrl(c);
     });
+}
+
+bool ExtractPort(const cJSON* item, int& out_port) {
+    if (!cJSON_IsNumber(item)) {
+        return false;
+    }
+    const double val = item->valuedouble;
+    if (val < 1.0 || val > 65535.0) {
+        return false;
+    }
+    const int port = static_cast<int>(val);
+    if (static_cast<double>(port) != val) {
+        return false;
+    }
+    out_port = port;
+    return true;
+}
+
+// Derive HTTP_BASE from the saved WebSocket URL: ws->http, wss->https, path/query stripped.
+std::string DeriveHttpBase(std::string_view ws_url) {
+    if (ws_url.empty() || ws_url.size() > kMaxUrlBytes) {
+        return {};
+    }
+    std::string base;
+    size_t authority_start = 0;
+    if (StartsWithIgnoreCase(ws_url, "wss://")) {
+        base = "https://";
+        authority_start = 6;
+    } else if (StartsWithIgnoreCase(ws_url, "ws://")) {
+        base = "http://";
+        authority_start = 5;
+    } else {
+        return {};
+    }
+
+    const size_t authority_end = ws_url.find_first_of("/?#", authority_start);
+    const std::string_view authority =
+        authority_end == std::string_view::npos
+            ? ws_url.substr(authority_start)
+            : ws_url.substr(authority_start, authority_end - authority_start);
+    if (authority.empty()) {
+        return {};
+    }
+    const bool has_bad_char = std::any_of(authority.begin(), authority.end(), [](unsigned char c) {
+        return std::isspace(c) || std::iscntrl(c);
+    });
+    if (has_bad_char) {
+        return {};
+    }
+
+    base.append(authority.data(), authority.size());
+    return base;
+}
+
+bool LoadServerConfig(ServerConfig& out) {
+    // Same NVS namespace/keys and Authorization/Device-Id/Client-Id headers as websocket_protocol.cc.
+    Settings settings("websocket", false);
+    const std::string ws_url = settings.GetString("url");
+    std::string token = settings.GetString("token");
+    if (ws_url.empty() || token.empty()) {
+        return false;
+    }
+
+    std::string http_base = DeriveHttpBase(ws_url);
+    if (http_base.empty()) {
+        return false;
+    }
+
+    if (token.find(' ') == std::string::npos) {
+        token = "Bearer " + token;
+    }
+
+    out.http_base = std::move(http_base);
+    out.auth_header = std::move(token);
+    out.device_id = SystemInfo::GetMacAddress();
+    out.client_id = Board::GetInstance().GetUuid();
+    return !out.device_id.empty() && !out.client_id.empty();
+}
+
+void SetDeviceHeaders(Http* http, const ServerConfig& config) {
+    http->SetHeader("Authorization", config.auth_header);
+    http->SetHeader("Device-Id", config.device_id);
+    http->SetHeader("Client-Id", config.client_id);
 }
 
 void DelayAtLeastMs(uint16_t pause_ms) {
@@ -385,85 +537,266 @@ ReadStatus ReadHttpExact(Http* http, uint8_t* dst, size_t len) {
     return ReadStatus::kOk;
 }
 
-JobRecord* FindHistoryLocked(BridgeState& state, std::string_view job_id) {
-    for (size_t i = 0; i < state.history_count; ++i) {
-        if (state.history[i].job_id == job_id) {
-            return &state.history[i];
+bool ReadHttpBodyBounded(Http* http, std::string& out, size_t max_bytes) {
+    out.clear();
+    char chunk[256];
+    while (true) {
+        auto ret = http->Read(chunk, sizeof(chunk));
+        if (!ret) {
+            return false;
+        }
+        if (*ret <= 0) {
+            return true;
+        }
+        const size_t n = static_cast<size_t>(*ret);
+        if (out.size() + n > max_bytes) {
+            return false;
+        }
+        out.append(chunk, n);
+    }
+}
+
+bool ParsePollResponse(const std::string& body, PollJob& out_job) {
+    CJsonUniquePtr root(cJSON_ParseWithLength(body.data(), body.size()));
+    if (root == nullptr || !cJSON_IsObject(root.get())) {
+        return false;
+    }
+
+    const cJSON* kind_item = cJSON_GetObjectItemCaseSensitive(root.get(), "kind");
+    if (!cJSON_IsString(kind_item) || kind_item->valuestring == nullptr) {
+        return false;
+    }
+
+    const cJSON* host_item = cJSON_GetObjectItemCaseSensitive(root.get(), "host");
+    const cJSON* port_item = cJSON_GetObjectItemCaseSensitive(root.get(), "port");
+    if (!cJSON_IsString(host_item) || host_item->valuestring == nullptr) {
+        return false;
+    }
+    int port = 0;
+    if (!ExtractPort(port_item, port)) {
+        return false;
+    }
+    const std::string_view host(host_item->valuestring);
+    if (!IsValidHost(host)) {
+        return false;
+    }
+
+    if (std::strcmp(kind_item->valuestring, "check") == 0) {
+        const cJSON* req_item = cJSON_GetObjectItemCaseSensitive(root.get(), "requestId");
+        if (!cJSON_IsString(req_item) || req_item->valuestring == nullptr ||
+            !IsValidId(req_item->valuestring)) {
+            return false;
+        }
+        out_job.kind = WorkKind::kCheckPrinter;
+        out_job.id = req_item->valuestring;
+        out_job.url.clear();
+        out_job.host.assign(host.data(), host.size());
+        out_job.port = port;
+        return true;
+    }
+
+    if (std::strcmp(kind_item->valuestring, "print") == 0) {
+        const cJSON* job_item = cJSON_GetObjectItemCaseSensitive(root.get(), "jobId");
+        const cJSON* url_item = cJSON_GetObjectItemCaseSensitive(root.get(), "url");
+        if (!cJSON_IsString(job_item) || job_item->valuestring == nullptr ||
+            !IsValidId(job_item->valuestring)) {
+            return false;
+        }
+        if (!cJSON_IsString(url_item) || url_item->valuestring == nullptr ||
+            !IsValidHttpUrl(url_item->valuestring)) {
+            return false;
+        }
+        out_job.kind = WorkKind::kPrintJob;
+        out_job.id = job_item->valuestring;
+        out_job.url = url_item->valuestring;
+        out_job.host.assign(host.data(), host.size());
+        out_job.port = port;
+        return true;
+    }
+
+    return false;
+}
+
+// One keep-alive client for poll and result requests: polling every second must not open a new
+// TCP/TLS connection each time (CPU and heap churn while audio runs). HttpClient reuses the
+// connection only when the previous response was fully read; otherwise it reconnects itself.
+Http* ApiClient(NetworkInterface* network, std::unique_ptr<Http>& client) {
+    if (!client) {
+        client = network->CreateHttp(0);
+        if (client) {
+            client->SetKeepAlive(true);
         }
     }
-    return nullptr;
+    return client.get();
 }
 
-void RecordHistoryLocked(BridgeState& state, const std::string& job_id, bool printed,
-                         const char* error_code) {
-    if (JobRecord* existing = FindHistoryLocked(state, job_id); existing != nullptr) {
-        existing->printed = printed;
-        existing->error_code = (error_code != nullptr) ? error_code : "";
-        return;
-    }
-    JobRecord& slot = state.history[state.history_head];
-    slot.job_id = job_id;
-    slot.printed = printed;
-    slot.error_code = (error_code != nullptr) ? error_code : "";
-    state.history_head = (state.history_head + 1) % kJobHistoryCapacity;
-    if (state.history_count < kJobHistoryCapacity) {
-        ++state.history_count;
+void ResetApiClient(std::unique_ptr<Http>& client) {
+    if (client) {
+        client->Close();
+        client.reset();
     }
 }
 
-void SendNotification(const char* method, CJsonUniquePtr params) {
+PollStatus PollOnce(NetworkInterface* network, std::unique_ptr<Http>& client,
+                    const ServerConfig& config, PollJob& out_job) {
+    Http* http = ApiClient(network, client);
+    if (http == nullptr) {
+        ESP_LOGE(kTag, "poll: failed to create HTTP client");
+        return PollStatus::kError;
+    }
+
+    http->SetTimeout(kPollHttpTimeoutMs);
+    SetDeviceHeaders(http, config);
+    http->SetHeader("Accept", "application/json");
+    http->SetHeader("Accept-Encoding", "identity");
+
+    const std::string poll_url = config.http_base + "/xiaozhi/print/poll";
+    if (auto opened = http->Open("GET", poll_url); !opened) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "poll: HTTP open failed");
+        return PollStatus::kError;
+    }
+
+    auto status_code = http->GetStatusCode();
+    if (!status_code) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "poll: HTTP status read failed");
+        return PollStatus::kError;
+    }
+
+    if (*status_code == 204) {
+        return PollStatus::kNoWork;  // keep the connection for the next poll
+    }
+    if (*status_code == 401) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "poll: HTTP 401 unauthorized");
+        return PollStatus::kUnauthorized;
+    }
+    if (*status_code != 200) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "poll: HTTP status=%d", *status_code);
+        return PollStatus::kError;
+    }
+
+    std::string body;
+    const bool read_ok = ReadHttpBodyBounded(http, body, kMaxPollResponseBytes);
+    if (!read_ok) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "poll: HTTP body read failed or exceeded limit");
+        return PollStatus::kError;
+    }
+
+    // Never log body (print jobs contain a single-use download URL with token).
+    if (!ParsePollResponse(body, out_job)) {
+        ESP_LOGW(kTag, "poll: invalid JSON job payload");
+        return PollStatus::kError;
+    }
+
+    return PollStatus::kJob;
+}
+
+std::string BuildPrintResultJson(const PrintOutcome& outcome) {
     CJsonUniquePtr root(cJSON_CreateObject());
-    if (root == nullptr || params == nullptr) {
-        ESP_LOGE(kTag, "Failed to allocate JSON notification");
-        return;
+    if (root == nullptr) {
+        return {};
     }
-    cJSON_AddStringToObject(root.get(), "jsonrpc", "2.0");
-    cJSON_AddStringToObject(root.get(), "method", method);
-    if (!cJSON_AddItemToObject(root.get(), "params", params.get())) {
-        ESP_LOGE(kTag, "Failed to attach notification params");
-        return;
+    cJSON_AddStringToObject(root.get(), "result", outcome.printed ? "printed" : "failed");
+    if (!outcome.printed && outcome.error_code != nullptr) {
+        cJSON_AddStringToObject(root.get(), "code", outcome.error_code);
     }
-    params.release();
+    cJSON_AddNumberToObject(root.get(), "bytes", static_cast<double>(outcome.bytes_written));
+    cJSON_AddNumberToObject(root.get(), "ms", static_cast<double>(outcome.elapsed_ms));
 
     CJsonStringUniquePtr encoded(cJSON_PrintUnformatted(root.get()));
     if (encoded == nullptr) {
-        ESP_LOGE(kTag, "Failed to serialize notification");
-        return;
+        return {};
     }
-    Application::GetInstance().SendMcpMessage(std::string(encoded.get()));
+    return std::string(encoded.get());
 }
 
-void SendPrintResultNotification(const std::string& job_id, const PrintOutcome& outcome) {
-    CJsonUniquePtr params(cJSON_CreateObject());
-    if (params == nullptr) {
-        return;
+std::string BuildCheckResultJson(bool ok, uint32_t elapsed_ms, const char* error_code) {
+    CJsonUniquePtr root(cJSON_CreateObject());
+    if (root == nullptr) {
+        return {};
     }
-    cJSON_AddStringToObject(params.get(), "job_id", job_id.c_str());
-    cJSON_AddStringToObject(params.get(), "result", outcome.printed ? "printed" : "failed");
-    if (!outcome.printed && outcome.error_code != nullptr) {
-        cJSON_AddStringToObject(params.get(), "code", outcome.error_code);
-    }
-    cJSON_AddNumberToObject(params.get(), "bytes", static_cast<double>(outcome.bytes_written));
-    cJSON_AddNumberToObject(params.get(), "ms", static_cast<double>(outcome.elapsed_ms));
-    SendNotification(kPrintResultMethod, std::move(params));
-}
-
-void SendPrinterCheckNotification(const std::string& request_id, bool ok, uint32_t ms,
-                                  const char* error_code) {
-    CJsonUniquePtr params(cJSON_CreateObject());
-    if (params == nullptr) {
-        return;
-    }
-    cJSON_AddStringToObject(params.get(), "request_id", request_id.c_str());
-    cJSON_AddBoolToObject(params.get(), "ok", ok);
-    cJSON_AddNumberToObject(params.get(), "ms", static_cast<double>(ms));
+    cJSON_AddBoolToObject(root.get(), "ok", ok);
+    cJSON_AddNumberToObject(root.get(), "ms", static_cast<double>(elapsed_ms));
     if (!ok && error_code != nullptr) {
-        cJSON_AddStringToObject(params.get(), "code", error_code);
+        cJSON_AddStringToObject(root.get(), "code", error_code);
     }
-    SendNotification(kPrinterCheckMethod, std::move(params));
+
+    CJsonStringUniquePtr encoded(cJSON_PrintUnformatted(root.get()));
+    if (encoded == nullptr) {
+        return {};
+    }
+    return std::string(encoded.get());
 }
 
-PrintOutcome ExecutePrintJob(const WorkItem& job, uint8_t* frame_buf) {
+PostStatus PostResultOnce(NetworkInterface* network, std::unique_ptr<Http>& client,
+                          const ServerConfig& config, const PendingResult& result) {
+    Http* http = ApiClient(network, client);
+    if (http == nullptr) {
+        ESP_LOGE(kTag, "post %s: failed to create HTTP client", result.label.c_str());
+        return PostStatus::kError;
+    }
+
+    http->SetTimeout(kPollHttpTimeoutMs);
+    SetDeviceHeaders(http, config);
+    http->SetHeader("Content-Type", "application/json");
+    http->SetContent(std::string(result.body));
+
+    const std::string post_url = config.http_base + result.path;
+    if (auto opened = http->Open("POST", post_url); !opened) {
+        ResetApiClient(client);
+        ESP_LOGW(kTag, "post %s: HTTP open failed", result.label.c_str());
+        return PostStatus::kError;
+    }
+
+    auto status_code = http->GetStatusCode();
+    if (!status_code || *status_code != 204) {
+        // Only an empty 204 leaves the connection reusable; anything else starts fresh.
+        ResetApiClient(client);
+    }
+    if (!status_code) {
+        ESP_LOGW(kTag, "post %s: HTTP status read failed", result.label.c_str());
+        return PostStatus::kError;
+    }
+    if (*status_code >= 200 && *status_code < 300) {
+        return PostStatus::kOk;
+    }
+    if (*status_code == 401) {
+        ESP_LOGW(kTag, "post %s: HTTP 401 unauthorized", result.label.c_str());
+        return PostStatus::kUnauthorized;
+    }
+    if (*status_code == 400) {
+        ESP_LOGE(kTag, "post %s: HTTP 400 bad request (dropping result)", result.label.c_str());
+        return PostStatus::kRejected;
+    }
+    ESP_LOGW(kTag, "post %s: HTTP status=%d", result.label.c_str(), *status_code);
+    return PostStatus::kError;
+}
+
+PostStatus PostResultWithRetries(NetworkInterface* network, std::unique_ptr<Http>& client,
+                                 const ServerConfig& config, const PendingResult& result) {
+    static constexpr uint32_t kRetryDelaysMs[] = {1000, 3000};
+    constexpr size_t kMaxAttempts = 3;
+
+    for (size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (attempt > 0) {
+            vTaskDelay(pdMS_TO_TICKS(kRetryDelaysMs[attempt - 1]));
+            if (!WifiManager::GetInstance().IsConnected()) {
+                return PostStatus::kError;
+            }
+        }
+        const PostStatus status = PostResultOnce(network, client, config, result);
+        if (status != PostStatus::kError) {
+            return status;
+        }
+    }
+    return PostStatus::kError;
+}
+
+PrintOutcome ExecutePrintJob(NetworkInterface* network, const PollJob& job, uint8_t* frame_buf) {
     const int64_t start_us = esp_timer_get_time();
     auto finish = [start_us](bool printed, const char* code, size_t bytes) -> PrintOutcome {
         const int64_t elapsed_us = esp_timer_get_time() - start_us;
@@ -488,19 +821,13 @@ PrintOutcome ExecutePrintJob(const WorkItem& job, uint8_t* frame_buf) {
         return finish(false, "connect_failed", 0);
     }
 
-    auto* network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        ESP_LOGW(kTag, "job=%s network unavailable", job.id.c_str());
-        return finish(false, "download_failed", 0);
-    }
-
     HttpGuard http(network->CreateHttp(0));
     if (http.get() == nullptr) {
         ESP_LOGE(kTag, "job=%s failed to create HTTP client", job.id.c_str());
         return finish(false, "download_failed", 0);
     }
 
-    http.get()->SetTimeout(kHttpTimeoutMs);
+    http.get()->SetTimeout(kDownloadHttpTimeoutMs);
     http.get()->SetHeader("Accept", "application/vnd.banbanhmi.print-stream");
     http.get()->SetHeader("Accept-Encoding", "identity");
 
@@ -584,11 +911,11 @@ PrintOutcome ExecutePrintJob(const WorkItem& job, uint8_t* frame_buf) {
     return finish(true, nullptr, total_bytes);
 }
 
-void ExecutePrinterCheck(const WorkItem& item) {
+PendingResult ExecutePrinterCheck(const PollJob& job) {
     const int64_t start_us = esp_timer_get_time();
     TcpConnectError connect_err = TcpConnectError::kNone;
     SocketGuard sock(
-        TcpConnectWithTimeout(item.host, item.port, kTcpConnectTimeoutMs, connect_err));
+        TcpConnectWithTimeout(job.host, job.port, kTcpConnectTimeoutMs, connect_err));
     const bool ok = (sock.get() >= 0);
     sock.Close();
 
@@ -596,241 +923,140 @@ void ExecutePrinterCheck(const WorkItem& item) {
     const uint32_t elapsed_ms = elapsed_us > 0 ? static_cast<uint32_t>(elapsed_us / 1000) : 0;
     const char* code = ok ? nullptr : TcpConnectErrorCode(connect_err);
 
-    ESP_LOGI(kTag, "check id=%s host=%s port=%d ok=%d ms=%lu code=%s", item.id.c_str(),
-             item.host.c_str(), item.port, ok ? 1 : 0, static_cast<unsigned long>(elapsed_ms),
+    ESP_LOGI(kTag, "check id=%s host=%s port=%d ok=%d ms=%lu code=%s", job.id.c_str(),
+             job.host.c_str(), job.port, ok ? 1 : 0, static_cast<unsigned long>(elapsed_ms),
              code != nullptr ? code : "none");
 
-    {
-        auto& state = GetState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        state.busy = false;
-    }
-
-    SendPrinterCheckNotification(item.id, ok, elapsed_ms, code);
+    PendingResult result;
+    result.path = "/xiaozhi/print/check/" + job.id + "/result";
+    result.body = BuildCheckResultJson(ok, elapsed_ms, code);
+    result.label = "check id=" + job.id;
+    return result;
 }
 
 void WorkerTaskEntry(void*) {
-    auto& state = GetState();
     std::unique_ptr<uint8_t[]> frame_buf(new (std::nothrow) uint8_t[kMaxFrameBytes]);
     if (!frame_buf) {
         ESP_LOGE(kTag, "Failed to allocate 4 KB BBP1 frame buffer");
     }
 
+    static PrintedHistory printed_history;
+    std::optional<PendingResult> pending_result;
+    std::unique_ptr<Http> api_client;  // keep-alive connection for poll + results
+
     for (;;) {
-        WorkItem* raw_item = nullptr;
-        if (xQueueReceive(state.queue, &raw_item, portMAX_DELAY) != pdTRUE ||
-            raw_item == nullptr) {
+        if (!WifiManager::GetInstance().IsConnected()) {
+            ResetApiClient(api_client);
+            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
             continue;
         }
-        std::unique_ptr<WorkItem> item(raw_item);
 
-        if (item->kind == WorkKind::kPrintJob) {
-            ESP_LOGI(kTag, "print start job=%s host=%s port=%d", item->id.c_str(),
-                     item->host.c_str(), item->port);
-            const PrintOutcome outcome = ExecutePrintJob(*item, frame_buf.get());
-            ESP_LOGI(kTag, "print done job=%s result=%s code=%s bytes=%lu ms=%lu",
-                     item->id.c_str(), outcome.printed ? "printed" : "failed",
-                     outcome.error_code != nullptr ? outcome.error_code : "none",
-                     static_cast<unsigned long>(outcome.bytes_written),
-                     static_cast<unsigned long>(outcome.elapsed_ms));
+        ServerConfig config;
+        if (!LoadServerConfig(config)) {
+            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+            continue;
+        }
 
-            {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                RecordHistoryLocked(state, item->id, outcome.printed, outcome.error_code);
-                state.active_job_id.clear();
-                state.busy = false;
+        auto* network = Board::GetInstance().GetNetwork();
+        if (network == nullptr) {
+            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+            continue;
+        }
+
+        if (pending_result.has_value()) {
+            const PostStatus post_status = PostResultWithRetries(network, api_client, config, *pending_result);
+            if (post_status == PostStatus::kOk || post_status == PostStatus::kRejected) {
+                pending_result.reset();
+            } else if (post_status == PostStatus::kUnauthorized) {
+                vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+                continue;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+                continue;
             }
+        }
 
-            SendPrintResultNotification(item->id, outcome);
-        } else if (item->kind == WorkKind::kCheckPrinter) {
-            ExecutePrinterCheck(*item);
+        PollJob job;
+        const PollStatus poll_status = PollOnce(network, api_client, config, job);
+        if (poll_status == PollStatus::kNoWork) {
+            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+            continue;
+        }
+        if (poll_status == PollStatus::kUnauthorized) {
+            vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+            continue;
+        }
+        if (poll_status != PollStatus::kJob) {
+            vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+            continue;
+        }
+
+        PendingResult result;
+        if (job.kind == WorkKind::kCheckPrinter) {
+            result = ExecutePrinterCheck(job);
+        } else {
+            PrintOutcome outcome;
+            if (const PrintedRecord* prior = printed_history.Find(job.id); prior != nullptr) {
+                ESP_LOGI(kTag, "print duplicate job=%s (skipping reprint)", job.id.c_str());
+                outcome = PrintOutcome{true, nullptr, prior->bytes_written, prior->elapsed_ms};
+            } else {
+                ESP_LOGI(kTag, "print start job=%s host=%s port=%d", job.id.c_str(),
+                         job.host.c_str(), job.port);
+                outcome = ExecutePrintJob(network, job, frame_buf.get());
+                ESP_LOGI(kTag, "print done job=%s result=%s code=%s bytes=%lu ms=%lu",
+                         job.id.c_str(), outcome.printed ? "printed" : "failed",
+                         outcome.error_code != nullptr ? outcome.error_code : "none",
+                         static_cast<unsigned long>(outcome.bytes_written),
+                         static_cast<unsigned long>(outcome.elapsed_ms));
+                if (outcome.printed) {
+                    printed_history.Record(job.id, outcome.bytes_written, outcome.elapsed_ms);
+                }
+            }
+            result.path = "/xiaozhi/print/" + job.id + "/result";
+            result.body = BuildPrintResultJson(outcome);
+            result.label = "print job=" + job.id;
+        }
+
+        if (result.body.empty()) {
+            ESP_LOGE(kTag, "post %s: failed to serialize result JSON", result.label.c_str());
+            vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+            continue;
+        }
+
+        const PostStatus post_status = PostResultWithRetries(network, api_client, config, result);
+        if (post_status == PostStatus::kUnauthorized) {
+            pending_result = std::move(result);
+            vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+        } else if (post_status == PostStatus::kError) {
+            pending_result = std::move(result);
+            vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
         }
     }
-}
-
-ToolResult HandlePrintJob(const PropertyList& properties) {
-    const auto& job_id = properties["job_id"].value<std::string>();
-    const auto& url = properties["url"].value<std::string>();
-    const auto& host = properties["host"].value<std::string>();
-    const int port = properties["port"].value<int>();
-
-    if (job_id.empty() || job_id.size() > kMaxJobIdBytes) {
-        return std::unexpected("invalid job_id");
-    }
-    if (!IsValidHttpUrl(url)) {
-        return std::unexpected("invalid url");
-    }
-    if (!IsValidHost(host)) {
-        return std::unexpected("invalid host");
-    }
-    if (port < 1 || port > 65535) {
-        return std::unexpected("invalid port");
-    }
-
-    auto& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-
-    if (state.queue == nullptr) {
-        return std::unexpected("printer bridge not ready");
-    }
-
-    // Never print the same job twice once printed (FR-014, SC-007).
-    // A previously failed job_id is allowed to retry (server R9 retries up to 3 times with
-    // the same print_jobs.id and a fresh download token), while job_status still reports its
-    // last failure until the retry starts.
-    if (const JobRecord* prior = FindHistoryLocked(state, job_id);
-        prior != nullptr && prior->printed) {
-        return ReturnValue(std::string("duplicate:printed"));
-    }
-
-    if (state.busy) {
-        if (state.active_job_id == job_id) {
-            return ReturnValue(std::string("accepted"));
-        }
-        return ReturnValue(std::string("busy"));
-    }
-
-    auto* item = new (std::nothrow) WorkItem{
-        WorkKind::kPrintJob,
-        job_id,
-        url,
-        host,
-        port,
-    };
-    if (item == nullptr) {
-        return ReturnValue(std::string("busy"));
-    }
-
-    if (xQueueSend(state.queue, &item, 0) != pdTRUE) {
-        delete item;
-        return ReturnValue(std::string("busy"));
-    }
-
-    state.busy = true;
-    state.active_job_id = job_id;
-    return ReturnValue(std::string("accepted"));
-}
-
-ToolResult HandleJobStatus(const PropertyList& properties) {
-    const auto& job_id = properties["job_id"].value<std::string>();
-    if (job_id.empty() || job_id.size() > kMaxJobIdBytes) {
-        return std::unexpected("invalid job_id");
-    }
-
-    auto& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-
-    if (state.busy && state.active_job_id == job_id) {
-        return ReturnValue(std::string("printing"));
-    }
-    if (const JobRecord* prior = FindHistoryLocked(state, job_id); prior != nullptr) {
-        if (prior->printed) {
-            return ReturnValue(std::string("printed"));
-        }
-        return ReturnValue(std::string("failed:") +
-                           (prior->error_code.empty() ? "write_failed" : prior->error_code));
-    }
-    return ReturnValue(std::string("unknown"));
-}
-
-ToolResult HandlePrinterCheck(const PropertyList& properties) {
-    const auto& host = properties["host"].value<std::string>();
-    const int port = properties["port"].value<int>();
-
-    if (!IsValidHost(host)) {
-        return std::unexpected("invalid host");
-    }
-    if (port < 1 || port > 65535) {
-        return std::unexpected("invalid port");
-    }
-
-    auto& state = GetState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-
-    if (state.queue == nullptr) {
-        return std::unexpected("printer bridge not ready");
-    }
-    if (state.busy) {
-        return ReturnValue(std::string("busy"));
-    }
-
-    const std::string request_id = "chk-" + std::to_string(++state.next_check_seq);
-    auto* item = new (std::nothrow) WorkItem{
-        WorkKind::kCheckPrinter,
-        request_id,
-        {},
-        host,
-        port,
-    };
-    if (item == nullptr) {
-        return ReturnValue(std::string("busy"));
-    }
-
-    if (xQueueSend(state.queue, &item, 0) != pdTRUE) {
-        delete item;
-        return ReturnValue(std::string("busy"));
-    }
-
-    state.busy = true;
-    return ReturnValue(std::string("accepted:") + request_id);
 }
 
 }  // namespace
 
-void RegisterPrinterBridgeTools() {
-    static bool registered = false;
-    if (registered) {
+void StartPrinterBridge() {
+    static bool started = false;
+    if (started) {
         return;
     }
-    registered = true;
-
-    auto& state = GetState();
-    state.queue = xQueueCreate(kWorkQueueLength, sizeof(WorkItem*));
-    if (state.queue == nullptr) {
-        ESP_LOGE(kTag, "Failed to create printer bridge queue");
-        return;
-    }
+    started = true;
 
     const BaseType_t created =
         xTaskCreate(WorkerTaskEntry, "printer_bridge", kPrinterTaskStackBytes, nullptr,
-                    kPrinterTaskPriority, &state.task);
+                    kPrinterTaskPriority, nullptr);
     if (created != pdPASS) {
+        started = false;
         ESP_LOGE(kTag, "Failed to create printer_bridge task");
-        vQueueDelete(state.queue);
-        state.queue = nullptr;
         return;
     }
 
-    auto& mcp_server = McpServer::GetInstance();
+    // The shared HTTP client logs every reused connection at INFO; with a 1 s poll that floods
+    // the serial log. Keep its warnings and errors.
+    esp_log_level_set("HttpClient", ESP_LOG_WARN);
 
-    mcp_server.AddTool(
-        "self.printer.print_job",
-        "Download a BBP1 paced thermal print stream from url and send it to host:port in a "
-        "background task. Returns accepted, duplicate:printed, or busy; completion is reported "
-        "via notifications/banbanhmi/print_result.",
-        PropertyList({Property("job_id", kPropertyTypeString).SetMaxLength(kMaxJobIdBytes),
-                      Property("url", kPropertyTypeString).SetMaxLength(kMaxUrlBytes),
-                      Property("host", kPropertyTypeString).SetMaxLength(kMaxHostBytes),
-                      Property("port", kPropertyTypeInteger, 1, 65535)}),
-        HandlePrintJob);
-
-    mcp_server.AddTool(
-        "self.printer.job_status",
-        "Query the status of a recent print job on the board. "
-        "Returns printing, printed, failed:<code>, or unknown.",
-        PropertyList({Property("job_id", kPropertyTypeString).SetMaxLength(kMaxJobIdBytes)}),
-        HandleJobStatus);
-
-    mcp_server.AddTool(
-        "self.printer.check",
-        "Test TCP connectivity to a LAN printer at host:port (2 s timeout) in a background task. "
-        "Returns accepted:<request_id> (or busy); result is reported via "
-        "notifications/banbanhmi/printer_check.",
-        PropertyList({Property("host", kPropertyTypeString).SetMaxLength(kMaxHostBytes),
-                      Property("port", kPropertyTypeInteger, 1, 65535)}),
-        HandlePrinterCheck);
-
-    ESP_LOGI(kTag, "Registered printer bridge tools (prio=%u, stack=%lu)",
+    ESP_LOGI(kTag, "Started printer_bridge polling task (prio=%u, stack=%lu)",
              static_cast<unsigned>(kPrinterTaskPriority),
              static_cast<unsigned long>(kPrinterTaskStackBytes));
 }
