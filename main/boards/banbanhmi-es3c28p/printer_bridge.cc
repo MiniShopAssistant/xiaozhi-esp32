@@ -653,13 +653,22 @@ PollStatus PollOnce(NetworkInterface* network, std::unique_ptr<Http>& client,
     http->SetHeader("Accept-Encoding", "identity");
 
     const std::string poll_url = config.http_base + "/xiaozhi/print/poll";
+    const int64_t poll_t0_us = esp_timer_get_time();
+    auto log_slow_poll = [&](const char* what) {
+        const int ms = static_cast<int>((esp_timer_get_time() - poll_t0_us) / 1000);
+        if (ms >= 400) {
+            ESP_LOGW(kTag, "poll slow: %s after %d ms", what, ms);
+        }
+    };
     if (auto opened = http->Open("GET", poll_url); !opened) {
+        log_slow_poll("open failed");
         ResetApiClient(client);
         ESP_LOGW(kTag, "poll: HTTP open failed");
         return PollStatus::kError;
     }
 
     auto status_code = http->GetStatusCode();
+    log_slow_poll(status_code ? "ok" : "status read failed");
     if (!status_code) {
         ResetApiClient(client);
         ESP_LOGW(kTag, "poll: HTTP status read failed");
@@ -890,11 +899,14 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
         http->SetHeader("Accept", "application/vnd.banbanhmi.print-stream");
         http->SetHeader("Accept-Encoding", "identity");
         // Never log job.url (contains single-use download token).
+        const int64_t attempt_t0_us = esp_timer_get_time();
         if (auto opened = http->Open("GET", job.url); opened) {
             opened_ok = true;
         } else {
             ResetApiClient(api_client);
         }
+        ESP_LOGI(kTag, "job=%s open attempt=%d ok=%d in %d ms", job.id.c_str(), attempt,
+                 opened_ok ? 1 : 0, static_cast<int>((esp_timer_get_time() - attempt_t0_us) / 1000));
     }
     if (!opened_ok) {
         ESP_LOGW(kTag, "job=%s HTTP open failed", job.id.c_str());
