@@ -1,7 +1,9 @@
 #include "printer_bridge.h"
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -796,7 +798,57 @@ PostStatus PostResultWithRetries(NetworkInterface* network, std::unique_ptr<Http
     return PostStatus::kError;
 }
 
-PrintOutcome ExecutePrintJob(NetworkInterface* network, const PollJob& job, uint8_t* frame_buf) {
+constexpr size_t kMaxStreamBytes = 256 * 1024;
+
+/** A whole BBP1 stream held in RAM (PSRAM when present), grown while it downloads. */
+struct StreamBuffer {
+    uint8_t* data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    ~StreamBuffer() { heap_caps_free(data); }
+    bool Reserve(size_t want) {
+        if (want <= cap) {
+            return true;
+        }
+        size_t next = cap == 0 ? 32 * 1024 : cap * 2;
+        while (next < want) {
+            next *= 2;
+        }
+        auto* grown = static_cast<uint8_t*>(
+            heap_caps_realloc(data, next, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (grown == nullptr) {
+            grown = static_cast<uint8_t*>(heap_caps_realloc(data, next, MALLOC_CAP_8BIT));
+        }
+        if (grown == nullptr) {
+            return false;
+        }
+        data = grown;
+        cap = next;
+        return true;
+    }
+};
+
+bool DownloadAll(Http* http, StreamBuffer& out) {
+    for (;;) {
+        if (!out.Reserve(out.len + 4096)) {
+            return false;
+        }
+        auto ret = http->Read(reinterpret_cast<char*>(out.data + out.len), out.cap - out.len);
+        if (!ret) {
+            return false;
+        }
+        if (*ret <= 0) {
+            return out.len > 0;  // clean end of body
+        }
+        out.len += static_cast<size_t>(*ret);
+        if (out.len > kMaxStreamBytes) {
+            return false;
+        }
+    }
+}
+
+PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& api_client,
+                             const ServerConfig& config, const PollJob& job, uint8_t* frame_buf) {
     const int64_t start_us = esp_timer_get_time();
     auto finish = [start_us](bool printed, const char* code, size_t bytes) -> PrintOutcome {
         const int64_t elapsed_us = esp_timer_get_time() - start_us;
@@ -821,94 +873,137 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, const PollJob& job, uint
         return finish(false, "connect_failed", 0);
     }
 
-    HttpGuard http(network->CreateHttp(0));
-    if (http.get() == nullptr) {
-        ESP_LOGE(kTag, "job=%s failed to create HTTP client", job.id.c_str());
-        return finish(false, "download_failed", 0);
+    // Reuse the keep-alive connection the poll already holds: a fresh HTTPS connection costs a TLS handshake
+    // (seconds on the ESP32) before the first byte of the label. A reused connection the server already closed
+    // fails at Open, before the request is sent, so one retry on a fresh connection is safe.
+    const int64_t open_start_us = esp_timer_get_time();
+    Http* http = nullptr;
+    bool opened_ok = false;
+    for (int attempt = 0; attempt < 2 && !opened_ok; ++attempt) {
+        http = ApiClient(network, api_client);
+        if (http == nullptr) {
+            ESP_LOGE(kTag, "job=%s failed to create HTTP client", job.id.c_str());
+            return finish(false, "download_failed", 0);
+        }
+        http->SetTimeout(kDownloadHttpTimeoutMs);
+        SetDeviceHeaders(http, config);
+        http->SetHeader("Accept", "application/vnd.banbanhmi.print-stream");
+        http->SetHeader("Accept-Encoding", "identity");
+        // Never log job.url (contains single-use download token).
+        if (auto opened = http->Open("GET", job.url); opened) {
+            opened_ok = true;
+        } else {
+            ResetApiClient(api_client);
+        }
     }
-
-    http.get()->SetTimeout(kDownloadHttpTimeoutMs);
-    http.get()->SetHeader("Accept", "application/vnd.banbanhmi.print-stream");
-    http.get()->SetHeader("Accept-Encoding", "identity");
-
-    // Never log job.url (contains single-use download token).
-    if (auto opened = http.get()->Open("GET", job.url); !opened) {
+    if (!opened_ok) {
         ESP_LOGW(kTag, "job=%s HTTP open failed", job.id.c_str());
         return finish(false, "download_failed", 0);
     }
 
-    auto status_code = http.get()->GetStatusCode();
+    auto status_code = http->GetStatusCode();
     if (!status_code || *status_code != 200) {
         ESP_LOGW(kTag, "job=%s HTTP status=%d", job.id.c_str(), status_code ? *status_code : -1);
+        ResetApiClient(api_client);
         return finish(false, "download_failed", 0);
     }
+    ESP_LOGI(kTag, "job=%s open+status in %d ms", job.id.c_str(),
+             static_cast<int>((esp_timer_get_time() - open_start_us) / 1000));
 
-    uint8_t header[kBbp1HeaderBytes];
-    const ReadStatus hdr_read = ReadHttpExact(http.get(), header, sizeof(header));
-    if (hdr_read == ReadStatus::kIoError) {
-        ESP_LOGW(kTag, "job=%s HTTP header read failed", job.id.c_str());
+    // Modem power save adds latency spikes to TCP; keep the radio awake while a label streams out.
+    wifi_ps_type_t saved_ps = WIFI_PS_NONE;
+    const bool ps_saved = esp_wifi_get_ps(&saved_ps) == ESP_OK;
+    if (ps_saved && saved_ps != WIFI_PS_NONE) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    auto restore_ps = [&]() {
+        if (ps_saved && saved_ps != WIFI_PS_NONE) {
+            esp_wifi_set_ps(saved_ps);
+        }
+    };
+
+    // Phase 1: download the whole BBP1 stream into RAM, so the printer is never waiting on the network
+    // and nothing interleaves with the paced writes of phase 2.
+    StreamBuffer stream;
+    const int64_t dl_start_us = esp_timer_get_time();
+    if (!DownloadAll(http, stream)) {
+        ESP_LOGW(kTag, "job=%s download failed after %u bytes", job.id.c_str(),
+                 static_cast<unsigned>(stream.len));
+        ResetApiClient(api_client);
+        restore_ps();
         return finish(false, "download_failed", 0);
     }
-    if (hdr_read == ReadStatus::kUnexpectedEof || header[0] != 'B' || header[1] != 'B' ||
-        header[2] != 'P' || header[3] != '1' || header[4] != kBbp1Version || header[5] != 0) {
+    ESP_LOGI(kTag, "job=%s downloaded %u bytes in %d ms", job.id.c_str(),
+             static_cast<unsigned>(stream.len),
+             static_cast<int>((esp_timer_get_time() - dl_start_us) / 1000));
+
+    const uint8_t* p = stream.data;
+    size_t left = stream.len;
+    if (left < kBbp1HeaderBytes || p[0] != 'B' || p[1] != 'B' || p[2] != 'P' || p[3] != '1' ||
+        p[4] != kBbp1Version || p[5] != 0) {
         ESP_LOGW(kTag, "job=%s invalid BBP1 header", job.id.c_str());
+        restore_ps();
         return finish(false, "bad_stream", 0);
     }
-
-    const uint16_t frame_count = ReadLe16(header + 6);
+    const uint16_t frame_count = ReadLe16(p + 6);
+    p += kBbp1HeaderBytes;
+    left -= kBbp1HeaderBytes;
     if (frame_count == 0) {
         ESP_LOGW(kTag, "job=%s empty BBP1 stream", job.id.c_str());
+        restore_ps();
         return finish(false, "bad_stream", 0);
     }
 
+    // Validate every frame before the first byte reaches the printer: a bad stream must not leave the
+    // printer half way through a raster command.
+    {
+        const uint8_t* q = p;
+        size_t rest = left;
+        for (uint16_t i = 0; i < frame_count; ++i) {
+            if (rest < kBbp1FrameHeaderBytes) {
+                ESP_LOGW(kTag, "job=%s truncated frame header idx=%u", job.id.c_str(),
+                         static_cast<unsigned>(i));
+                restore_ps();
+                return finish(false, "bad_stream", 0);
+            }
+            const uint16_t len = ReadLe16(q);
+            if (len < 1 || len > kMaxFrameBytes || rest < kBbp1FrameHeaderBytes + len) {
+                ESP_LOGW(kTag, "job=%s invalid or truncated frame idx=%u len=%u", job.id.c_str(),
+                         static_cast<unsigned>(i), static_cast<unsigned>(len));
+                restore_ps();
+                return finish(false, "bad_stream", 0);
+            }
+            q += kBbp1FrameHeaderBytes + len;
+            rest -= kBbp1FrameHeaderBytes + len;
+        }
+    }
+
+    // Phase 2: paced writes straight from RAM.
     size_t total_bytes = 0;
     for (uint16_t i = 0; i < frame_count; ++i) {
-        uint8_t frame_hdr[kBbp1FrameHeaderBytes];
-        const ReadStatus fh_read = ReadHttpExact(http.get(), frame_hdr, sizeof(frame_hdr));
-        if (fh_read == ReadStatus::kIoError) {
-            ESP_LOGW(kTag, "job=%s HTTP frame header read failed idx=%u", job.id.c_str(),
-                     static_cast<unsigned>(i));
-            return finish(false, "download_failed", total_bytes);
-        }
-        if (fh_read == ReadStatus::kUnexpectedEof) {
-            ESP_LOGW(kTag, "job=%s truncated frame header idx=%u", job.id.c_str(),
-                     static_cast<unsigned>(i));
-            return finish(false, "bad_stream", total_bytes);
-        }
+        const uint16_t frame_len = ReadLe16(p);
+        const uint16_t pause_ms = ReadLe16(p + 2);
+        const uint8_t* body = p + kBbp1FrameHeaderBytes;
 
-        const uint16_t frame_len = ReadLe16(frame_hdr);
-        const uint16_t pause_ms = ReadLe16(frame_hdr + 2);
-        if (frame_len < 1 || frame_len > kMaxFrameBytes) {
-            ESP_LOGW(kTag, "job=%s invalid frame length=%u idx=%u", job.id.c_str(),
-                     static_cast<unsigned>(frame_len), static_cast<unsigned>(i));
-            return finish(false, "bad_stream", total_bytes);
-        }
-
-        const ReadStatus body_read = ReadHttpExact(http.get(), frame_buf, frame_len);
-        if (body_read == ReadStatus::kIoError) {
-            ESP_LOGW(kTag, "job=%s HTTP frame body read failed idx=%u", job.id.c_str(),
-                     static_cast<unsigned>(i));
-            return finish(false, "download_failed", total_bytes);
-        }
-        if (body_read == ReadStatus::kUnexpectedEof) {
-            ESP_LOGW(kTag, "job=%s truncated frame body idx=%u", job.id.c_str(),
-                     static_cast<unsigned>(i));
-            return finish(false, "bad_stream", total_bytes);
-        }
-
-        if (!TcpWriteChunked(sock.get(), frame_buf, frame_len)) {
+        const int64_t write_start_us = esp_timer_get_time();
+        if (!TcpWriteChunked(sock.get(), body, frame_len)) {
             ESP_LOGW(kTag, "job=%s TCP write failed idx=%u errno=%d", job.id.c_str(),
                      static_cast<unsigned>(i), errno);
+            restore_ps();
             return finish(false, "write_failed", total_bytes);
         }
         total_bytes += frame_len;
+        ESP_LOGI(kTag, "job=%s frame idx=%u/%u len=%u pause=%u write_ms=%d", job.id.c_str(),
+                 static_cast<unsigned>(i), static_cast<unsigned>(frame_count),
+                 static_cast<unsigned>(frame_len), static_cast<unsigned>(pause_ms),
+                 static_cast<int>((esp_timer_get_time() - write_start_us) / 1000));
 
         DelayAtLeastMs(pause_ms);
+        p += kBbp1FrameHeaderBytes + frame_len;
     }
 
     sock.Close();
-    http.Close();
-    return finish(true, nullptr, total_bytes);
+    { restore_ps(); return finish(true, nullptr, total_bytes); }
 }
 
 PendingResult ExecutePrinterCheck(const PollJob& job) {
@@ -977,7 +1072,12 @@ void WorkerTaskEntry(void*) {
         }
 
         PollJob job;
-        const PollStatus poll_status = PollOnce(network, api_client, config, job);
+        PollStatus poll_status = PollOnce(network, api_client, config, job);
+        if (poll_status == PollStatus::kError) {
+            // A reused keep-alive connection that the server side already closed fails the request; PollOnce
+            // dropped it, so one immediate retry opens a fresh connection instead of waiting out the backoff.
+            poll_status = PollOnce(network, api_client, config, job);
+        }
         if (poll_status == PollStatus::kNoWork) {
             vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
             continue;
@@ -1002,7 +1102,7 @@ void WorkerTaskEntry(void*) {
             } else {
                 ESP_LOGI(kTag, "print start job=%s host=%s port=%d", job.id.c_str(),
                          job.host.c_str(), job.port);
-                outcome = ExecutePrintJob(network, job, frame_buf.get());
+                outcome = ExecutePrintJob(network, api_client, config, job, frame_buf.get());
                 ESP_LOGI(kTag, "print done job=%s result=%s code=%s bytes=%lu ms=%lu",
                          job.id.c_str(), outcome.printed ? "printed" : "failed",
                          outcome.error_code != nullptr ? outcome.error_code : "none",
