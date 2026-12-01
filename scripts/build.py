@@ -1589,6 +1589,7 @@ def build_board(
     language: Optional[str] = None,
     wake_word: Optional[str] = None,
     custom_wake_word: Optional[dict[str, object]] = None,
+    ota_url: Optional[str] = None,
     build_options: Optional[dict[str, object]] = None,
     idf_version: tuple[int, int, int] = (6, 0, 0),
 ) -> None:
@@ -1716,6 +1717,12 @@ def build_board(
             )
         user_options.extend(wake_word_options)
         validation_symbols.append((wake_word_symbols, "--wake-word"))
+        if ota_url is not None:
+            # every build starts from a fresh sdkconfig, so the OTA URL falls back to the upstream cloud
+            # (api.tenclass.net) unless it is given here: the board would then talk to that server
+            if not re.fullmatch(r"https?://[^\s\"\\]+", ota_url):
+                raise ValueError("--ota-url must be an http(s) URL without spaces or quotes")
+            user_options.append(f'CONFIG_OTA_URL="{ota_url}"')
 
         # A build entry may carry semantic defaults to preserve an existing
         # board-specific behavior after it moves out of hardcoded C++.
@@ -1895,6 +1902,14 @@ def main(argv: Optional[list[str]] = None) -> None:
         default=20,
         metavar="PERCENT",
         help="With --wake-word custom: detection threshold 1-99, smaller is more sensitive (default 20)",
+    )
+    parser.add_argument(
+        "--ota-url",
+        metavar="URL",
+        help=(
+            "OTA check URL the board calls first (it returns the WebSocket address). Without it the build "
+            "keeps the upstream default https://api.tenclass.net/xiaozhi/ota/, the original xiaozhi cloud"
+        ),
     )
     parser.add_argument(
         "--build-options-json",
@@ -2083,6 +2098,7 @@ def main(argv: Optional[list[str]] = None) -> None:
                 "language": args.custom_wake_word_language,
                 "threshold": args.custom_wake_word_threshold,
             },
+            ota_url=args.ota_url,
             build_options=parsed_build_options,
             idf_version=idf_version,
         )
