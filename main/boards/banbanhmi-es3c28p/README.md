@@ -59,6 +59,7 @@ Lệnh trên bật wake word AFE `"Hi,Lily"` (`wn9_hilili_tts`), gửi dữ li�
   - `tts_fail`
   - `ack` (âm "tít" ngắn `Lang::Sounds::OGG_POPUP`)
   - `hold` (âm cảnh báo `Lang::Sounds::OGG_EXCLAMATION`)
+  - `wake_ack` (câu "Dạ" ngắn `Lang::Sounds::OGG_PHRASE_WAKE_ACK`, phát khi mở phiên bằng wakeword)
 - `self.screen.show_text`: Hiển thị văn bản UTF-8 (tối đa 200 byte) ở bong bóng trả lời trên cùng theo tham số chuỗi `text` (tối đa 3 dòng `kViFont20`, tràn sẽ rút gọn bằng dấu `...`; truyền chuỗi rỗng để xóa).
 - `self.screen.show_status`: Cập nhật màn hình trạng thái phiên nghe theo các tham số `state` (`listening` | `processing` | `open_order` | `asking` | `awaiting_ok` | `closed`; state lạ hiển thị như `listening`), `text` (UTF-8, tối đa 40 ký tự / 160 byte; hiển thị ở bong bóng câu người bán bên dưới, riêng `asking` hiển thị ở bong bóng "máy nói" trên cùng), và `countdown_s` (số nguyên tuỳ chọn `0..120`, mặc định `0`). Khi `state = "open_order"` và `countdown_s > 0`, board đếm ngược `"Tự chốt sau N giây"` mỗi 1 giây trên thanh trên cùng; mọi lệnh `show_status` mới hoặc thay đổi trạng thái sẽ huỷ bộ đếm.
 - `self.session.close`: Đưa thiết bị từ trạng thái đang nghe/đang nói về trạng thái nghỉ (`idle`) mà không đóng kênh WebSocket, tự động tắt xử lý giọng nói và bật lại nhận diện wake word.

@@ -54,6 +54,7 @@ const PhraseEntry* FindPhrase(std::string_view id) {
         {"tts_fail", Lang::Sounds::OGG_PHRASE_TTS_FAIL},
         {"ack", Lang::Sounds::OGG_POPUP},
         {"hold", Lang::Sounds::OGG_EXCLAMATION},
+        {"wake_ack", Lang::Sounds::OGG_PHRASE_WAKE_ACK},
     };
     for (const auto& entry : kPhrases) {
         if (id == entry.id) {
@@ -83,7 +84,7 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
     mcp_server.AddTool(
         "self.audio.play_phrase",
         "Play a short embedded Vietnamese audio phrase by id. "
-        "Allowed ids: listening, not_heard, offline, quota, too_long, not_ready, tts_fail, ack, hold.",
+        "Allowed ids: listening, not_heard, offline, quota, too_long, not_ready, tts_fail, ack, hold, wake_ack.",
         PropertyList({Property("id", kPropertyTypeString)}),
         [](const PropertyList& properties) -> ToolResult {
             const auto& id = properties["id"].value<std::string>();
