@@ -9,6 +9,9 @@
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
 
+#include <algorithm>
+#include <string>
+
 #define TAG "CustomWakeWord"
 
 CustomWakeWord::CustomWakeWord()
@@ -92,7 +95,22 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         owns_models_ = models_ != nullptr;
 #ifdef CONFIG_CUSTOM_WAKE_WORD
         threshold_ = CONFIG_CUSTOM_WAKE_WORD_THRESHOLD / 100.0f;
-        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake"});
+        // several variants of the wake word are separated by '|' (e.g. "li li|lei li")
+        {
+            std::string variants = CONFIG_CUSTOM_WAKE_WORD;
+            size_t start = 0;
+            while (start <= variants.size()) {
+                size_t end = variants.find('|', start);
+                if (end == std::string::npos) end = variants.size();
+                std::string variant = variants.substr(start, end - start);
+                size_t first = variant.find_first_not_of(' ');
+                size_t last = variant.find_last_not_of(' ');
+                if (first != std::string::npos) {
+                    commands_.push_back({variant.substr(first, last - first + 1), CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake"});
+                }
+                start = end + 1;
+            }
+        }
 #endif
     } else {
         models_ = models_list;
@@ -145,8 +163,9 @@ std::vector<std::string> CustomWakeWord::GetWakeWords() const {
         return words;
     }
     for (const auto& command : commands_) {
-        if (command.action == "wake" && !command.text.empty()) {
-            words.push_back(command.text);
+        if (command.action == "wake" && !command.text.empty() &&
+            std::find(words.begin(), words.end(), command.text) == words.end()) {
+            words.push_back(command.text);  // variants share one display text: list it once
         }
     }
     return words;

@@ -1072,12 +1072,16 @@ def main():
             "language": language,
             "duration": 3000,  # Default duration in ms
             "threshold": custom_wake_word_config['threshold'],
+            # CONFIG_CUSTOM_WAKE_WORD may list several variants of one wake word, separated by '|'
+            # (e.g. "li li|lei li"); each becomes its own command and all share the display text
             "commands": [
                 {
-                    "command": custom_wake_word_config['wake_word'],
+                    "command": variant,
                     "text": custom_wake_word_config['display'],
                     "action": "wake"
                 }
+                for variant in (v.strip() for v in custom_wake_word_config['wake_word'].split('|'))
+                if variant
             ]
         }
         print(f"  custom wake word: {custom_wake_word_config['wake_word']} ({custom_wake_word_config['display']})")
