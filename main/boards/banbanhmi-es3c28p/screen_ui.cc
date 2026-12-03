@@ -3,6 +3,8 @@
 #include "vi_font_metrics.h"
 #include "vi_lv_font.h"
 
+#include <esp_timer.h>
+
 #include <cstdio>
 #include <string>
 
@@ -131,7 +133,17 @@ void ScreenUi::SetObjVisible(lv_obj_t* obj, bool visible) {
     }
 }
 
+bool ScreenUi::AcceptDebouncedTap(int64_t& last_tap_us) {
+    const int64_t now_us = esp_timer_get_time();
+    if (last_tap_us > 0 && (now_us - last_tap_us) < kTouchDebounceUs) {
+        return false;
+    }
+    last_tap_us = now_us;
+    return true;
+}
+
 void ScreenUi::Init(lv_obj_t* parent, const ScreenUiCallbacks& callbacks, ThemeMode initial_theme) {
+    callbacks_ = callbacks;
     theme_mode_ = initial_theme;
 
     status_root_ = lv_obj_create(parent);
@@ -204,8 +216,7 @@ void ScreenUi::BuildHeader(const ScreenUiCallbacks& callbacks) {
     lv_obj_set_style_bg_opa(theme_hit_, LV_OPA_TRANSP, 0);
     if (callbacks.on_theme_tap != nullptr) {
         lv_obj_add_flag(theme_hit_, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(theme_hit_, callbacks.on_theme_tap, LV_EVENT_CLICKED,
-                            callbacks.theme_user_data);
+        lv_obj_add_event_cb(theme_hit_, ThemeTapCb, LV_EVENT_CLICKED, this);
     }
 
     theme_chip_ = lv_obj_create(theme_hit_);
@@ -215,6 +226,7 @@ void ScreenUi::BuildHeader(const ScreenUiCallbacks& callbacks) {
     lv_obj_set_style_bg_opa(theme_chip_, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(theme_chip_, 1, 0);
     lv_obj_set_style_border_side(theme_chip_, LV_BORDER_SIDE_FULL, 0);
+    lv_obj_set_style_clip_corner(theme_chip_, true, 0);
 
     BuildThemeIcon();
 
@@ -233,9 +245,10 @@ void ScreenUi::BuildThemeIcon() {
     lv_obj_set_style_bg_opa(theme_icon_box_, LV_OPA_TRANSP, 0);
     lv_obj_center(theme_icon_box_);
 
-    // Sun icon (shown when currently in light mode, or toggled by US2): core circle + 4 cardinal ticks.
+    // Sun icon (shown on light theme): 8x8 disk + 8 detached rays centered in 20x20 box
+    // (docs/design/board-screen/SPEC.md:161, FR-004).
     sun_core_ = lv_obj_create(theme_icon_box_);
-    InitPlainBox(sun_core_, 10, 10);
+    InitPlainBox(sun_core_, 8, 8);
     lv_obj_set_style_radius(sun_core_, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(sun_core_, LV_OPA_COVER, 0);
     lv_obj_center(sun_core_);
@@ -246,13 +259,17 @@ void ScreenUi::BuildThemeIcon() {
         int dx;
         int dy;
     };
-    static constexpr RaySpec kRays[4] = {
-        {2, 3, 0, -8},  // top
-        {2, 3, 0, 8},   // bottom
-        {3, 2, -8, 0},  // left
-        {3, 2, 8, 0},   // right
+    static constexpr RaySpec kRays[8] = {
+        {2, 3, 0, -7},   // north
+        {2, 3, 0, 7},    // south
+        {3, 2, -7, 0},   // west
+        {3, 2, 7, 0},    // east
+        {2, 2, -5, -5},  // north-west
+        {2, 2, 5, -5},   // north-east
+        {2, 2, -5, 5},   // south-west
+        {2, 2, 5, 5},    // south-east
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         sun_rays_[i] = lv_obj_create(theme_icon_box_);
         InitPlainBox(sun_rays_[i], kRays[i].w, kRays[i].h);
         lv_obj_set_style_radius(sun_rays_[i], 1, 0);
@@ -740,9 +757,20 @@ void ScreenUi::SyncPagerTimer(PagedTextBlock& pager, lv_timer_t* timer) {
     }
 }
 
+void ScreenUi::ThemeTapCb(lv_event_t* e) {
+    auto* self = static_cast<ScreenUi*>(lv_event_get_user_data(e));
+    if (self == nullptr || self->callbacks_.on_theme_tap == nullptr) {
+        return;
+    }
+    if (!AcceptDebouncedTap(self->last_theme_tap_us_)) {
+        return;
+    }
+    self->callbacks_.on_theme_tap(self->callbacks_.theme_user_data);
+}
+
 void ScreenUi::UserCardTapCb(lv_event_t* e) {
     auto* self = static_cast<ScreenUi*>(lv_event_get_user_data(e));
-    if (self == nullptr) {
+    if (self == nullptr || !AcceptDebouncedTap(self->last_user_tap_us_)) {
         return;
     }
     if (self->user_pager_.OnTap()) {
@@ -753,7 +781,7 @@ void ScreenUi::UserCardTapCb(lv_event_t* e) {
 
 void ScreenUi::AssistantCardTapCb(lv_event_t* e) {
     auto* self = static_cast<ScreenUi*>(lv_event_get_user_data(e));
-    if (self == nullptr) {
+    if (self == nullptr || !AcceptDebouncedTap(self->last_assistant_tap_us_)) {
         return;
     }
     if (self->assistant_pager_.OnTap()) {

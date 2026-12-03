@@ -6,6 +6,7 @@
 
 #include <lvgl.h>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -31,7 +32,7 @@ struct ScreenVisualState {
 struct ScreenUiCallbacks {
     lv_event_cb_t on_primary_event = nullptr;
     void* primary_user_data = nullptr;
-    lv_event_cb_t on_theme_tap = nullptr;
+    void (*on_theme_tap)(void* user_data) = nullptr;
     void* theme_user_data = nullptr;
 };
 
@@ -87,8 +88,11 @@ private:
     static constexpr const char* kUserPlaceholder = "Bạn nói, tôi nghe";
     static constexpr const char* kAssistantPlaceholder = "Máy sẽ trả lời\nở đây";
 
+    static constexpr int64_t kTouchDebounceUs = 30 * 1000;
+
     static void InitPlainBox(lv_obj_t* obj, int w, int h);
     static void SetObjVisible(lv_obj_t* obj, bool visible);
+    static bool AcceptDebouncedTap(int64_t& last_tap_us);
 
     void BuildHeader(const ScreenUiCallbacks& callbacks);
     void BuildThemeIcon();
@@ -103,11 +107,13 @@ private:
 
     void SyncPagerTimer(PagedTextBlock& pager, lv_timer_t* timer);
 
+    static void ThemeTapCb(lv_event_t* e);
     static void UserCardTapCb(lv_event_t* e);
     static void AssistantCardTapCb(lv_event_t* e);
     static void UserPagerTimerCb(lv_timer_t* timer);
     static void AssistantPagerTimerCb(lv_timer_t* timer);
 
+    ScreenUiCallbacks callbacks_{};
     lv_obj_t* status_root_ = nullptr;
 
     // Header (0, 0, 320, 40)
@@ -119,7 +125,8 @@ private:
     lv_obj_t* theme_chip_ = nullptr;
     lv_obj_t* theme_icon_box_ = nullptr;
     lv_obj_t* sun_core_ = nullptr;
-    lv_obj_t* sun_rays_[4] = {nullptr, nullptr, nullptr, nullptr};
+    lv_obj_t* sun_rays_[8] = {nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr, nullptr};
     lv_obj_t* moon_body_ = nullptr;
     lv_obj_t* moon_cutout_ = nullptr;
     lv_obj_t* online_dot_ = nullptr;
@@ -159,6 +166,9 @@ private:
     PagedTextBlock assistant_pager_;
     ThemeMode theme_mode_ = ThemeMode::kLight;
     ScreenVisualState visual_state_;
+    int64_t last_theme_tap_us_ = 0;
+    int64_t last_user_tap_us_ = 0;
+    int64_t last_assistant_tap_us_ = 0;
 };
 
 #endif  // BANBANHMI_ES3C28P_SCREEN_UI_H

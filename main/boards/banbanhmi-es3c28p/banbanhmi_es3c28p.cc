@@ -6,8 +6,10 @@
 #include "device_state.h"
 #include "device_tools.h"
 #include "display/lcd_display.h"
+#include "display/lvgl_display/lvgl_theme.h"
 #include "led/led.h"
 #include "screen_ui.h"
+#include "settings.h"
 #include "theme_palette.h"
 #include "vi_font_metrics.h"
 #include "vi_lv_font.h"
@@ -132,6 +134,8 @@ private:
 class Es3c28pDisplay : public SpiLcdDisplay {
 private:
     static constexpr uint32_t kCountdownIntervalMs = 1000;
+    static constexpr const char* kUiNvsNamespace = "banbanhmi_ui";
+    static constexpr const char* kThemeNvsKey = "screen_theme";
 
 public:
     Es3c28pDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
@@ -149,13 +153,22 @@ public:
     void SetupUI() override {
         SpiLcdDisplay::SetupUI();
 
+        // Load persisted board theme (defaults to light if missing or invalid, FR-010).
+        {
+            Settings ui_settings(kUiNvsNamespace, false);
+            theme_mode_ = ParseStoredThemeMode(ui_settings.GetString(kThemeNvsKey, ""));
+        }
+        SyncBaseThemePointer(theme_mode_);
+
         DisplayLockGuard lock(this);
         lv_obj_t* screen = lv_screen_active();
 
         ScreenUiCallbacks callbacks;
         callbacks.on_primary_event = PttEventCb;
         callbacks.primary_user_data = this;
-        ui_.Init(screen, callbacks, ThemeMode::kLight);
+        callbacks.on_theme_tap = ThemeTapCb;
+        callbacks.theme_user_data = this;
+        ui_.Init(screen, callbacks, theme_mode_);
         ApplyVisualState();
 
 #ifdef CONFIG_BANBANHMI_TOUCH_TEST
@@ -308,6 +321,33 @@ public:
         }
     }
 
+    // Overrides Display::SetTheme so callers through Display* update the board theme and NVS
+    // `banbanhmi_ui/screen_theme` without writing duplicate entries to upstream `display/theme` (R2).
+    void SetTheme(Theme* theme) override {
+        if (theme == nullptr) {
+            return;
+        }
+        const auto action = ParseThemeAction(theme->name());
+        if (!action.has_value()) {
+            return;
+        }
+        ApplyScreenThemeAction(*action);
+    }
+
+    // Thread-safe theme switch (called by MCP `self.screen.set_theme` or `SetTheme`).
+    // Persists to NVS only when the mode actually changes (FR-010).
+    ThemeMode ApplyScreenThemeAction(ThemeAction action) {
+        ThemeApplyResult res{theme_mode_, false};
+        {
+            DisplayLockGuard lock(this);
+            res = ApplyThemeLocked(action);
+        }
+        if (res.changed) {
+            PersistThemeMode(res.mode);
+        }
+        return res.mode;
+    }
+
     // Removes matching startup wakeword hints cleanly without clearing newer replies.
     void RemoveChatMessage(const char* role, const char* content) override {
         SpiLcdDisplay::RemoveChatMessage(role, content);
@@ -327,6 +367,7 @@ public:
 private:
     ScreenUi ui_;
     lv_timer_t* countdown_timer_ = nullptr;
+    ThemeMode theme_mode_ = ThemeMode::kLight;
     ScreenSessionState status_state_ = ScreenSessionState::kClosed;
     int countdown_remaining_ = 0;
     bool countdown_active_ = false;
@@ -361,6 +402,44 @@ private:
             }
         }
         return false;
+    }
+
+    void SyncBaseThemePointer(ThemeMode mode) {
+        Theme* matched = LvglThemeManager::GetInstance().GetTheme(ThemeModeToString(mode));
+        if (matched != nullptr) {
+            current_theme_ = matched;
+        }
+    }
+
+    static void PersistThemeMode(ThemeMode mode) {
+        Settings ui_settings(kUiNvsNamespace, true);
+        ui_settings.SetString(kThemeNvsKey, ThemeModeToString(mode));
+    }
+
+    // Caller must hold the display lock.
+    ThemeApplyResult ApplyThemeLocked(ThemeAction action) {
+        const ThemeApplyResult res = ::ApplyThemeAction(theme_mode_, action);
+        if (!res.changed) {
+            return res;
+        }
+        theme_mode_ = res.mode;
+        SyncBaseThemePointer(theme_mode_);
+        ui_.ApplyTheme(theme_mode_);
+        return res;
+    }
+
+    // LVGL callback already runs with the display lock held; schedule NVS write off the LVGL task.
+    static void ThemeTapCb(void* user_data) {
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self == nullptr) {
+            return;
+        }
+        const ThemeApplyResult res = self->ApplyThemeLocked(ThemeAction::kToggle);
+        if (res.changed) {
+            const ThemeMode mode = res.mode;
+            ESP_LOGI(TAG, "Screen theme toggled by tap -> %s", ThemeModeToString(mode));
+            Application::GetInstance().Schedule([mode]() { PersistThemeMode(mode); });
+        }
     }
 
     // Caller must hold the display lock.
@@ -686,6 +765,16 @@ public:
                 }
             });
         StartConnectivityMonitor([this](bool offline) { display_->SetOffline(offline); });
+    }
+
+    void StartNetwork() override {
+        // Runs after McpServer::AddCommonTools() (application.cc:120,189), so replacing
+        // self.screen.set_theme here overrides the upstream tool cleanly (spec 019 R2).
+        RegisterBanBanhMiThemeTool([this](ThemeAction action) -> ThemeMode {
+            return display_ != nullptr ? display_->ApplyScreenThemeAction(action)
+                                       : ThemeMode::kLight;
+        });
+        WifiBoard::StartNetwork();
     }
 
     virtual Led* GetLed() override {

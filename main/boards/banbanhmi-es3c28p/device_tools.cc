@@ -194,3 +194,27 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
 
     StartPrinterBridge();
 }
+
+void RegisterBanBanhMiThemeTool(ThemeActionCallback on_theme_action) {
+    auto& mcp_server = McpServer::GetInstance();
+    mcp_server.RemoveTool("self.screen.set_theme");
+    mcp_server.AddTool(
+        "self.screen.set_theme",
+        "Set the screen color theme. Allowed values: light, dark, toggle.",
+        PropertyList({Property("theme", kPropertyTypeString)}),
+        [on_theme_action = std::move(on_theme_action)](const PropertyList& properties) -> ToolResult {
+            const auto& raw = properties["theme"].value<std::string>();
+            const auto action = ParseThemeAction(raw);
+            if (!action.has_value()) {
+                return std::unexpected("invalid theme");
+            }
+            if (!on_theme_action) {
+                return std::unexpected("display not available");
+            }
+            const ThemeMode next = on_theme_action(*action);
+            const char* theme_name = ThemeModeToString(next);
+            ESP_LOGI(kTag, "set_theme theme=%s t=%lld ms", theme_name,
+                     static_cast<long long>(esp_timer_get_time() / 1000));
+            return ReturnValue(std::string(theme_name));
+        });
+}
