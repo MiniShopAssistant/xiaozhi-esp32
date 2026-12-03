@@ -1,3 +1,4 @@
+#include "button_context.h"
 #include "text_pager.h"
 #include "theme_palette.h"
 #include "vi_font_metrics.h"
@@ -739,6 +740,233 @@ void TestPagedTextBlockStateMachineAndDedup() {
     EXPECT_FALSE(pager.wrapped_to_start());
 }
 
+void TestPrimaryButtonPriorityTable() {
+    EXPECT_EQ(kHoldThresholdMs, 250u);
+    EXPECT_EQ(kTouchDebounceMs, 30u);
+
+    // Priority 1: offline overrides everything (including speaking, asking, ptt_pressed).
+    {
+        ButtonContextInput in;
+        in.offline = true;
+        in.speaking = true;
+        in.device_listening = true;
+        in.ptt_pressed = true;
+        in.status_state = SessionUiState::kAsking;
+        const PrimaryButtonSpec spec = ResolvePrimaryButton(in);
+        EXPECT_EQ(spec.action, PrimaryButtonAction::kTapRetry);
+        EXPECT_EQ(spec.icon, PrimaryButtonIcon::kRetry);
+        EXPECT_EQ(spec.color_role, ButtonColorRole::kOffline);
+        EXPECT_EQ(std::string_view(spec.label), "TH\xE1\xBB\xAC\nL\xE1\xBA\xA0I");
+    }
+
+    // Priority 2: speaking overrides asking / processing / listening / closed.
+    {
+        ButtonContextInput in;
+        in.speaking = true;
+        in.status_state = SessionUiState::kAsking;
+        in.ptt_pressed = true;
+        const PrimaryButtonSpec spec = ResolvePrimaryButton(in);
+        EXPECT_EQ(spec.action, PrimaryButtonAction::kTapSkipTts);
+        EXPECT_EQ(spec.icon, PrimaryButtonIcon::kSpeakerMute);
+        EXPECT_EQ(spec.color_role, ButtonColorRole::kDanger);
+        EXPECT_EQ(std::string_view(spec.label), "B\xE1\xBB\x8E\nQUA");
+
+        // When speaking ends while still asking, button transitions cleanly to TRẢ LỜI.
+        in.speaking = false;
+        in.ptt_pressed = false;
+        const PrimaryButtonSpec after_speak = ResolvePrimaryButton(in);
+        EXPECT_EQ(after_speak.action, PrimaryButtonAction::kHoldAnswer);
+        EXPECT_EQ(after_speak.icon, PrimaryButtonIcon::kMic);
+        EXPECT_EQ(after_speak.color_role, ButtonColorRole::kIdle);
+        EXPECT_EQ(std::string_view(after_speak.label), "TR\xE1\xBA\xA2\nL\xE1\xBB\x9CI");
+    }
+
+    // Priority 3: asking (idle vs ptt_pressed, overrides device_listening).
+    {
+        ButtonContextInput in;
+        in.status_state = SessionUiState::kAsking;
+        in.device_listening = true;
+        in.ptt_pressed = false;
+        const PrimaryButtonSpec idle = ResolvePrimaryButton(in);
+        EXPECT_EQ(idle.action, PrimaryButtonAction::kHoldAnswer);
+        EXPECT_EQ(idle.icon, PrimaryButtonIcon::kMic);
+        EXPECT_EQ(idle.color_role, ButtonColorRole::kIdle);
+        EXPECT_EQ(std::string_view(idle.label), "TR\xE1\xBA\xA2\nL\xE1\xBB\x9CI");
+
+        in.ptt_pressed = true;
+        const PrimaryButtonSpec active = ResolvePrimaryButton(in);
+        EXPECT_EQ(active.action, PrimaryButtonAction::kHoldAnswer);
+        EXPECT_EQ(active.color_role, ButtonColorRole::kActive);
+    }
+
+    // Priority 4: processing ("XỬ LÝ", warn, ignores ptt_pressed).
+    {
+        ButtonContextInput in;
+        in.status_state = SessionUiState::kProcessing;
+        in.device_listening = true;
+        in.ptt_pressed = true;
+        const PrimaryButtonSpec spec = ResolvePrimaryButton(in);
+        EXPECT_EQ(spec.action, PrimaryButtonAction::kDisabledWait);
+        EXPECT_EQ(spec.icon, PrimaryButtonIcon::kWaitDots);
+        EXPECT_EQ(spec.color_role, ButtonColorRole::kWarn);
+        EXPECT_EQ(std::string_view(spec.label), "X\xE1\xBB\xAC L\xC3\x9D");
+    }
+
+    // Priority 5: listening, open_order, awaiting_ok, or device_listening == true.
+    const SessionUiState listen_states[] = {
+        SessionUiState::kListening,
+        SessionUiState::kOpenOrder,
+        SessionUiState::kAwaitingOk,
+    };
+    for (SessionUiState st : listen_states) {
+        ButtonContextInput in;
+        in.status_state = st;
+        in.ptt_pressed = false;
+        const PrimaryButtonSpec idle = ResolvePrimaryButton(in);
+        EXPECT_EQ(idle.action, PrimaryButtonAction::kHoldToTalk);
+        EXPECT_EQ(idle.icon, PrimaryButtonIcon::kMic);
+        EXPECT_EQ(idle.color_role, ButtonColorRole::kIdle);
+        EXPECT_EQ(std::string_view(idle.label), "GI\xE1\xBB\xAE \xC4\x90\xE1\xBB\x82\nN\xC3\x93I");
+
+        in.ptt_pressed = true;
+        const PrimaryButtonSpec active = ResolvePrimaryButton(in);
+        EXPECT_EQ(active.action, PrimaryButtonAction::kHoldToTalk);
+        EXPECT_EQ(active.color_role, ButtonColorRole::kActive);
+    }
+    {
+        // Local device_listening while status_state is still kClosed -> GIỮ ĐỂ NÓI.
+        ButtonContextInput in;
+        in.status_state = SessionUiState::kClosed;
+        in.device_listening = true;
+        const PrimaryButtonSpec spec = ResolvePrimaryButton(in);
+        EXPECT_EQ(spec.action, PrimaryButtonAction::kHoldToTalk);
+        EXPECT_EQ(spec.color_role, ButtonColorRole::kIdle);
+        EXPECT_EQ(std::string_view(spec.label), "GI\xE1\xBB\xAE \xC4\x90\xE1\xBB\x82\nN\xC3\x93I");
+    }
+
+    // Priority 6: closed & online -> GỌI LILY (idle vs ptt_pressed).
+    {
+        ButtonContextInput in;
+        in.status_state = SessionUiState::kClosed;
+        const PrimaryButtonSpec idle = ResolvePrimaryButton(in);
+        EXPECT_EQ(idle.action, PrimaryButtonAction::kTapCallOrHoldPtt);
+        EXPECT_EQ(idle.icon, PrimaryButtonIcon::kMic);
+        EXPECT_EQ(idle.color_role, ButtonColorRole::kIdle);
+        EXPECT_EQ(std::string_view(idle.label), "G\xE1\xBB\x8CI\nLILY");
+
+        in.ptt_pressed = true;
+        const PrimaryButtonSpec active = ResolvePrimaryButton(in);
+        EXPECT_EQ(active.action, PrimaryButtonAction::kTapCallOrHoldPtt);
+        EXPECT_EQ(active.color_role, ButtonColorRole::kActive);
+    }
+}
+
+void TestPrimaryButtonGesturesAndDebounce() {
+    EXPECT_FALSE(IsHoldDuration(0));
+    EXPECT_FALSE(IsHoldDuration(249));
+    EXPECT_TRUE(IsHoldDuration(250));
+    EXPECT_TRUE(IsHoldDuration(600));
+
+    // Tap retry & skip_tts trigger immediately on press and reject bounce < 30 ms.
+    {
+        PrimaryButtonGesture g;
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapRetry, 1000),
+                  PrimaryGestureCommand::kTriggerRetry);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapRetry, 1020), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapRetry, 1029), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapRetry, 1030),
+                  PrimaryGestureCommand::kTriggerRetry);
+        EXPECT_EQ(g.OnRelease(1040), PrimaryGestureCommand::kNone);
+
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapSkipTts, 2000),
+                  PrimaryGestureCommand::kTriggerSkipTts);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapSkipTts, 2015), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapSkipTts, 2030),
+                  PrimaryGestureCommand::kTriggerSkipTts);
+    }
+
+    // kDisabledWait ("XỬ LÝ") ignores all presses and releases.
+    {
+        PrimaryButtonGesture g;
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kDisabledWait, 1000), PrimaryGestureCommand::kNone);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+        EXPECT_EQ(g.OnRelease(1100), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnPressLost(1200), PrimaryGestureCommand::kNone);
+    }
+
+    // kTapCallOrHoldPtt: tap < 250 ms triggers tap call; hold >= 250 ms triggers hold PTT.
+    {
+        PrimaryButtonGesture g;
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapCallOrHoldPtt, 1000),
+                  PrimaryGestureCommand::kArmHoldTimer);
+        EXPECT_TRUE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+        EXPECT_EQ(g.OnRelease(1249), PrimaryGestureCommand::kTriggerTapCall);
+        EXPECT_FALSE(g.is_pressed());
+
+        // Bounce press within 30 ms of release is rejected.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapCallOrHoldPtt, 1265),
+                  PrimaryGestureCommand::kNone);
+        EXPECT_FALSE(g.is_pressed());
+
+        // Press after >= 30 ms and hold >= 250 ms -> promoted by hold timer, ended on release.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapCallOrHoldPtt, 1300),
+                  PrimaryGestureCommand::kArmHoldTimer);
+        EXPECT_EQ(g.OnHoldTimer(1549), PrimaryGestureCommand::kNone);
+        EXPECT_FALSE(g.is_hold_active());
+        EXPECT_EQ(g.OnHoldTimer(1550), PrimaryGestureCommand::kBeginHold);
+        EXPECT_TRUE(g.is_pressed());
+        EXPECT_TRUE(g.is_hold_active());
+        EXPECT_EQ(g.OnRelease(1900), PrimaryGestureCommand::kEndHold);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+
+        // PRESS_LOST during <250 ms pending hold cancels cleanly without calling or sticking.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapCallOrHoldPtt, 2000),
+                  PrimaryGestureCommand::kArmHoldTimer);
+        EXPECT_TRUE(g.is_pressed());
+        EXPECT_EQ(g.OnPressLost(2100), PrimaryGestureCommand::kCancelPendingHold);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+
+        // PRESS_LOST after hold promoted ends hold cleanly and clears ptt_pressed.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kTapCallOrHoldPtt, 3000),
+                  PrimaryGestureCommand::kArmHoldTimer);
+        EXPECT_EQ(g.OnHoldTimer(3250), PrimaryGestureCommand::kBeginHold);
+        EXPECT_EQ(g.OnPressLost(3500), PrimaryGestureCommand::kEndHold);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+    }
+
+    // kHoldToTalk and kHoldAnswer: immediate hold begin, release/PRESS_LOST cleanly ends hold.
+    {
+        PrimaryButtonGesture g;
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kHoldToTalk, 1000),
+                  PrimaryGestureCommand::kBeginHold);
+        EXPECT_TRUE(g.is_pressed());
+        EXPECT_TRUE(g.is_hold_active());
+        EXPECT_EQ(g.active_action(), PrimaryButtonAction::kHoldToTalk);
+        // Duplicate press while already held is ignored.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kHoldToTalk, 1050), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnRelease(1400), PrimaryGestureCommand::kEndHold);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+
+        // Bounce < 30 ms after release ignored; >= 30 ms accepted; PRESS_LOST ends cleanly.
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kHoldAnswer, 1420), PrimaryGestureCommand::kNone);
+        EXPECT_EQ(g.OnPress(PrimaryButtonAction::kHoldAnswer, 1430),
+                  PrimaryGestureCommand::kBeginHold);
+        EXPECT_EQ(g.active_action(), PrimaryButtonAction::kHoldAnswer);
+        EXPECT_TRUE(g.is_pressed());
+        EXPECT_EQ(g.OnPressLost(1700), PrimaryGestureCommand::kEndHold);
+        EXPECT_FALSE(g.is_pressed());
+        EXPECT_FALSE(g.is_hold_active());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +981,8 @@ int main() {
     TestPagedTextBlockLongSingleWordAndCap();
     TestPagedTextBlockDurationFormula();
     TestPagedTextBlockStateMachineAndDedup();
+    TestPrimaryButtonPriorityTable();
+    TestPrimaryButtonGesturesAndDebounce();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

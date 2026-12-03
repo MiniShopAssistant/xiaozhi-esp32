@@ -1,6 +1,7 @@
 #ifndef BANBANHMI_ES3C28P_SCREEN_UI_H
 #define BANBANHMI_ES3C28P_SCREEN_UI_H
 
+#include "button_context.h"
 #include "text_pager.h"
 #include "theme_palette.h"
 
@@ -10,17 +11,8 @@
 #include <string>
 #include <string_view>
 
-enum class ScreenSessionState : uint8_t {
-    kClosed = 0,
-    kListening,
-    kProcessing,
-    kOpenOrder,
-    kAsking,
-    kAwaitingOk,
-};
-
 struct ScreenVisualState {
-    ScreenSessionState status_state = ScreenSessionState::kClosed;
+    SessionUiState status_state = SessionUiState::kClosed;
     bool offline = false;
     bool speaking = false;
     bool device_listening = false;
@@ -30,7 +22,13 @@ struct ScreenVisualState {
 };
 
 struct ScreenUiCallbacks {
-    lv_event_cb_t on_primary_event = nullptr;
+    void (*on_primary_retry)(void* user_data) = nullptr;
+    void (*on_primary_skip_tts)(void* user_data) = nullptr;
+    void (*on_primary_tap_call)(void* user_data) = nullptr;
+    void (*on_primary_hold_start)(PrimaryButtonAction action, void* user_data) = nullptr;
+    void (*on_primary_hold_end)(PrimaryButtonAction action, void* user_data) = nullptr;
+    void (*on_primary_pressed_changed)(bool pressed, void* user_data) = nullptr;
+    lv_event_cb_t on_primary_raw_event = nullptr;
     void* primary_user_data = nullptr;
     void (*on_theme_tap)(void* user_data) = nullptr;
     void* theme_user_data = nullptr;
@@ -75,6 +73,7 @@ public:
 
     void UpdateVisualState(const ScreenVisualState& state);
     void UpdateCountdownOnly(int countdown_remaining, bool countdown_active);
+    void CancelPrimaryGesture();
 
     // Read-only accessors (used by optional CONFIG_BANBANHMI_TOUCH_TEST instrumentation).
     lv_obj_t* status_root() const { return status_root_; }
@@ -88,21 +87,25 @@ private:
     static constexpr const char* kUserPlaceholder = "Bạn nói, tôi nghe";
     static constexpr const char* kAssistantPlaceholder = "Máy sẽ trả lời\nở đây";
 
-    static constexpr int64_t kTouchDebounceUs = 30 * 1000;
+    static constexpr int64_t kTouchDebounceUs = static_cast<int64_t>(kTouchDebounceMs) * 1000;
 
     static void InitPlainBox(lv_obj_t* obj, int w, int h);
     static void SetObjVisible(lv_obj_t* obj, bool visible);
     static bool AcceptDebouncedTap(int64_t& last_tap_us);
 
+    ButtonContextInput BuildButtonContextInput() const;
+
     void BuildHeader(const ScreenUiCallbacks& callbacks);
     void BuildThemeIcon();
     void BuildLeftCards();
-    void BuildRightColumn(const ScreenUiCallbacks& callbacks);
+    void BuildRightColumn();
+    void BuildPrimaryIcons();
 
     void RenderUserCard();
     void RenderAssistantCard();
     void RenderOrderCard();
     void RenderPrimaryButton();
+    void RenderPrimaryIcon(PrimaryButtonIcon icon, uint32_t fg_hex, uint32_t bg_hex);
     void RenderThemeIcon();
 
     void SyncPagerTimer(PagedTextBlock& pager, lv_timer_t* timer);
@@ -110,6 +113,8 @@ private:
     static void ThemeTapCb(lv_event_t* e);
     static void UserCardTapCb(lv_event_t* e);
     static void AssistantCardTapCb(lv_event_t* e);
+    static void PrimaryBtnEventCb(lv_event_t* e);
+    static void PrimaryHoldTimerCb(lv_timer_t* timer);
     static void UserPagerTimerCb(lv_timer_t* timer);
     static void AssistantPagerTimerCb(lv_timer_t* timer);
 
@@ -155,15 +160,30 @@ private:
 
     // Right column: circular primary button (220, 76, 88, 88) & disabled secondary slot (234, 178, 84, 50)
     lv_obj_t* primary_btn_ = nullptr;
+    lv_obj_t* primary_icon_box_ = nullptr;
+    lv_obj_t* mic_capsule_ = nullptr;
+    lv_obj_t* mic_arc_ = nullptr;
+    lv_obj_t* mic_stem_ = nullptr;
+    lv_obj_t* mic_base_ = nullptr;
+    lv_obj_t* spk_body_ = nullptr;
+    lv_obj_t* spk_cone_ = nullptr;
+    lv_obj_t* spk_x_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    lv_obj_t* retry_ring_ = nullptr;
+    lv_obj_t* retry_gap_ = nullptr;
+    lv_obj_t* retry_arrow_h_ = nullptr;
+    lv_obj_t* retry_arrow_v_ = nullptr;
+    lv_obj_t* wait_dots_[3] = {nullptr, nullptr, nullptr};
     lv_obj_t* primary_label_ = nullptr;
     lv_obj_t* secondary_btn_ = nullptr;
     lv_obj_t* secondary_dash_ = nullptr;
 
     lv_timer_t* user_pager_timer_ = nullptr;
     lv_timer_t* assistant_pager_timer_ = nullptr;
+    lv_timer_t* primary_hold_timer_ = nullptr;
 
     PagedTextBlock user_pager_;
     PagedTextBlock assistant_pager_;
+    PrimaryButtonGesture primary_gesture_;
     ThemeMode theme_mode_ = ThemeMode::kLight;
     ScreenVisualState visual_state_;
     int64_t last_theme_tap_us_ = 0;

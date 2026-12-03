@@ -12,4 +12,8 @@ void StartConnectivityMonitor(std::function<void(bool offline)> on_change);
 
 bool IsServerOffline();
 
+// Wakes the connectivity monitor task immediately to probe the server (spec 019 R5, FR-017).
+// Non-blocking (safe from LVGL callbacks) and rate-limited to at most once per 1,000 ms.
+void TriggerConnectivityProbeNow();
+
 #endif  // BANBANHMI_ES3C28P_CONNECTIVITY_H

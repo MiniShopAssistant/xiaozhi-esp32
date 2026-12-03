@@ -164,7 +164,15 @@ public:
         lv_obj_t* screen = lv_screen_active();
 
         ScreenUiCallbacks callbacks;
-        callbacks.on_primary_event = PttEventCb;
+        callbacks.on_primary_retry = PrimaryRetryCb;
+        callbacks.on_primary_skip_tts = PrimarySkipTtsCb;
+        callbacks.on_primary_tap_call = PrimaryTapCallCb;
+        callbacks.on_primary_hold_start = PrimaryHoldStartCb;
+        callbacks.on_primary_hold_end = PrimaryHoldEndCb;
+        callbacks.on_primary_pressed_changed = PrimaryPressedChangedCb;
+#ifdef CONFIG_BANBANHMI_TOUCH_TEST
+        callbacks.on_primary_raw_event = PrimaryRawEventCb;
+#endif
         callbacks.primary_user_data = this;
         callbacks.on_theme_tap = ThemeTapCb;
         callbacks.theme_user_data = this;
@@ -200,28 +208,28 @@ public:
         DisplayLockGuard lock(this);
         StopCountdownTimer();
 
-        ScreenSessionState mapped = ScreenSessionState::kListening;
+        SessionUiState mapped = SessionUiState::kListening;
         if (state == "closed") {
-            mapped = ScreenSessionState::kClosed;
+            mapped = SessionUiState::kClosed;
         } else if (state == "listening") {
-            mapped = ScreenSessionState::kListening;
+            mapped = SessionUiState::kListening;
         } else if (state == "processing") {
-            mapped = ScreenSessionState::kProcessing;
+            mapped = SessionUiState::kProcessing;
         } else if (state == "open_order") {
-            mapped = ScreenSessionState::kOpenOrder;
+            mapped = SessionUiState::kOpenOrder;
         } else if (state == "asking") {
-            mapped = ScreenSessionState::kAsking;
+            mapped = SessionUiState::kAsking;
         } else if (state == "awaiting_ok") {
-            mapped = ScreenSessionState::kAwaitingOk;
+            mapped = SessionUiState::kAwaitingOk;
         }
 
         status_state_ = mapped;
-        server_status_active_ = (mapped != ScreenSessionState::kClosed);
+        server_status_active_ = (mapped != SessionUiState::kClosed);
 
-        if (mapped == ScreenSessionState::kClosed) {
+        if (mapped == SessionUiState::kClosed) {
             ui_.SetUserText("");
             ui_.SetAssistantText("");
-        } else if (mapped == ScreenSessionState::kAsking) {
+        } else if (mapped == SessionUiState::kAsking) {
             if (!IsFallbackStatusText(text)) {
                 ui_.SetAssistantText(text);
             }
@@ -229,15 +237,15 @@ public:
             const bool user_changed = ui_.SetUserText(text);
             // Clear the previous reply only when a new non-empty seller utterance starts processing
             // (contracts/device-protocol.md §1.2).
-            if (mapped == ScreenSessionState::kProcessing && user_changed &&
+            if (mapped == SessionUiState::kProcessing && user_changed &&
                 !ui_.user_full_text().empty()) {
                 ui_.SetAssistantText("");
             }
         }
         // When state != "closed" and IsFallbackStatusText(text), preserve both user and assistant pagers.
 
-        if ((mapped == ScreenSessionState::kOpenOrder ||
-             mapped == ScreenSessionState::kAwaitingOk) &&
+        if ((mapped == SessionUiState::kOpenOrder ||
+             mapped == SessionUiState::kAwaitingOk) &&
             countdown_s > 0) {
             countdown_remaining_ = countdown_s;
             countdown_active_ = true;
@@ -258,13 +266,16 @@ public:
             StopCountdownTimer();
             countdown_active_ = false;
             countdown_remaining_ = 0;
+            ptt_pressed_ = false;
+            hold_mode_ = HoldMode::kNone;
+            ui_.CancelPrimaryGesture();
         }
         ApplyVisualState();
     }
 
     // Called on the main task via ScreenStateIndicator when the device state changes.
     // Hides the conversation overlay during Wi-Fi/activation/OTA setup (FR-019) and mirrors
-    // local listening/speaking states onto the screen.
+    // local listening/speaking states onto the screen (even while server_status_active_ is true).
     void OnDeviceStateChanged(DeviceState state) {
         DisplayLockGuard lock(this);
         const bool show_setup_ui = (state == kDeviceStateWifiConfiguring ||
@@ -282,22 +293,23 @@ public:
             if (!server_status_active_) {
                 StopCountdownTimer();
                 countdown_active_ = false;
-                status_state_ = ScreenSessionState::kListening;
+                status_state_ = SessionUiState::kListening;
             }
             ApplyVisualState();
             return;
         }
 
+        const bool listening_changed = device_listening_;
         device_listening_ = false;
         if (state == kDeviceStateIdle && !server_status_active_ && !ptt_pressed_) {
             StopCountdownTimer();
             countdown_active_ = false;
-            status_state_ = ScreenSessionState::kClosed;
+            status_state_ = SessionUiState::kClosed;
             ApplyVisualState();
             return;
         }
 
-        if (speaking_changed) {
+        if (speaking_changed || listening_changed) {
             ApplyVisualState();
         }
     }
@@ -365,18 +377,25 @@ public:
     }
 
 private:
+    enum class HoldMode : uint8_t {
+        kNone = 0,
+        kManualPtt,
+        kHandsFreeFlush,
+    };
+
     ScreenUi ui_;
     lv_timer_t* countdown_timer_ = nullptr;
     ThemeMode theme_mode_ = ThemeMode::kLight;
-    ScreenSessionState status_state_ = ScreenSessionState::kClosed;
+    SessionUiState status_state_ = SessionUiState::kClosed;
     int countdown_remaining_ = 0;
     bool countdown_active_ = false;
     bool server_status_active_ = false;
     bool offline_ = false;
     bool speaking_ = false;
     bool device_listening_ = false;
-    // true between an accepted press and its release: a rejected press (offline) never starts a turn
+    // true while finger is pressed/held on the primary button
     bool ptt_pressed_ = false;
+    HoldMode hold_mode_ = HoldMode::kNone;
 
     // Server sends these fixed placeholder texts in `show_status` before any transcript exists.
     static bool IsFallbackStatusText(const std::string& text) {
@@ -478,11 +497,87 @@ private:
         self->ui_.UpdateCountdownOnly(self->countdown_remaining_, self->countdown_active_);
     }
 
-    static void PttEventCb(lv_event_t* e) {
-        auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(e));
-        lv_event_code_t code = lv_event_get_code(e);
+    // LVGL callbacks already run with the display lock held; do not take DisplayLockGuard.
+    static void PrimaryRetryCb(void* /*user_data*/) {
+        // Trigger an immediate non-blocking connectivity probe without starting recording (FR-017(1), R5).
+        TriggerConnectivityProbeNow();
+    }
+
+    static void PrimarySkipTtsCb(void* /*user_data*/) {
+        // Drain local Opus decode queue immediately (<60 ms, SC-004), then enqueue skip_tts before
+        // fallback abort onto Application::main_tasks_ FIFO (contracts/device-protocol.md §3.3).
+        auto& app = Application::GetInstance();
+        app.GetAudioService().ResetDecoder();
+        app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/banbanhmi/skip_tts\"}");
+        app.Schedule([]() { Application::GetInstance().AbortSpeaking(kAbortReasonNone); });
+    }
+
+    static void PrimaryTapCallCb(void* /*user_data*/) {
+        if (IsServerOffline()) {
+            return;
+        }
+        // Short tap (<250 ms) on GỌI LILY opens a hands-free listening session (listen start auto, R3).
+        Application::GetInstance().ToggleChatState();
+    }
+
+    static void PrimaryPressedChangedCb(bool pressed, void* user_data) {
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self != nullptr) {
+            self->ptt_pressed_ = pressed;
+        }
+    }
+
+    static void PrimaryHoldStartCb(PrimaryButtonAction action, void* user_data) {
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self == nullptr || IsServerOffline()) {
+            return;
+        }
+        self->ptt_pressed_ = true;
+        auto& app = Application::GetInstance();
+        if ((action == PrimaryButtonAction::kHoldToTalk ||
+             action == PrimaryButtonAction::kHoldAnswer) &&
+            app.GetDeviceState() == kDeviceStateListening) {
+            // Mic is already streaming hands-free: show ptt_active and flush VAD on release (R3).
+            self->hold_mode_ = HoldMode::kHandsFreeFlush;
+            self->ApplyVisualState();
+            return;
+        }
+        // Closed hold (>=250 ms) or idle-state hold: keep ADR-0046 & assistant (spec 011) manual PTT.
+        self->hold_mode_ = HoldMode::kManualPtt;
+        self->StopCountdownTimer();
+        self->countdown_active_ = false;
+        self->ApplyVisualState();
+        app.StartListening();
+    }
+
+    static void PrimaryHoldEndCb(PrimaryButtonAction /*action*/, void* user_data) {
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self == nullptr) {
+            return;
+        }
+        self->ptt_pressed_ = false;
+        const HoldMode mode = self->hold_mode_;
+        self->hold_mode_ = HoldMode::kNone;
+        if (mode == HoldMode::kHandsFreeFlush) {
+            self->ApplyVisualState();
+            NoteRelease();
+            Application::GetInstance().SendMcpMessage(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/banbanhmi/vad_flush\"}");
+            return;
+        }
+        if (mode == HoldMode::kManualPtt) {
+            if (!self->server_status_active_) {
+                self->status_state_ = SessionUiState::kClosed;
+            }
+            self->ApplyVisualState();
+            NoteRelease();
+            Application::GetInstance().StopListening();
+        }
+    }
 
 #ifdef CONFIG_BANBANHMI_TOUCH_TEST
+    static void PrimaryRawEventCb(lv_event_t* e) {
+        lv_event_code_t code = lv_event_get_code(e);
         lv_indev_t* indev = lv_indev_active();
         lv_point_t p = {0, 0};
         if (indev != nullptr) {
@@ -499,33 +594,8 @@ private:
         if (code == LV_EVENT_PRESSED) {
             LogNearestTarget(p);
         }
-#endif
-
-        // LVGL callbacks already run with the display lock held; do not take DisplayLockGuard
-        if (code == LV_EVENT_PRESSED) {
-            if (IsServerOffline()) {
-                // FR-028: no conversation while the server is unreachable, say so instead
-                PlayBoardPhrase("offline");
-                return;
-            }
-            self->ptt_pressed_ = true;
-            self->StopCountdownTimer();
-            self->countdown_active_ = false;
-            self->ApplyVisualState();
-            Application::GetInstance().StartListening();
-        } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-            if (!self->ptt_pressed_) {
-                return;
-            }
-            self->ptt_pressed_ = false;
-            if (!self->server_status_active_) {
-                self->status_state_ = ScreenSessionState::kClosed;
-            }
-            self->ApplyVisualState();
-            NoteRelease();
-            Application::GetInstance().StopListening();
-        }
     }
+#endif
 
 #ifdef CONFIG_BANBANHMI_TOUCH_TEST
     static void ScreenTouchTestCb(lv_event_t* e) {
@@ -596,9 +666,15 @@ private:
 
 class BanBanhMiEs3c28pBoard : public WifiBoard {
 private:
+    enum class BootHoldMode : uint8_t {
+        kNone = 0,
+        kManualPtt,
+        kHandsFreeFlush,
+    };
+
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     Button boot_button_;
-    bool boot_talking_ = false;
+    BootHoldMode boot_hold_mode_ = BootHoldMode::kNone;
     Es3c28pDisplay* display_ = nullptr;
 
     void InitializeI2c() {
@@ -735,16 +811,27 @@ private:
                 PlayBoardPhrase("offline");
                 return;
             }
-            boot_talking_ = true;
+            if (state == kDeviceStateListening) {
+                // Hands-free mic is already active; flush VAD on release without turning mic off (R3, FR-018).
+                boot_hold_mode_ = BootHoldMode::kHandsFreeFlush;
+                return;
+            }
+            boot_hold_mode_ = BootHoldMode::kManualPtt;
             app.StartListening();
         });
         boot_button_.OnPressUp([this]() {
-            if (!boot_talking_) {
+            if (boot_hold_mode_ == BootHoldMode::kNone) {
                 return;
             }
-            boot_talking_ = false;
+            const BootHoldMode mode = boot_hold_mode_;
+            boot_hold_mode_ = BootHoldMode::kNone;
             NoteRelease();
-            Application::GetInstance().StopListening();
+            if (mode == BootHoldMode::kHandsFreeFlush) {
+                Application::GetInstance().SendMcpMessage(
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/banbanhmi/vad_flush\"}");
+            } else {
+                Application::GetInstance().StopListening();
+            }
         });
     }
 

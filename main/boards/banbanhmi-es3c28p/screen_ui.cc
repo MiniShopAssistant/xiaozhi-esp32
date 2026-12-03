@@ -6,6 +6,7 @@
 #include <esp_timer.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -75,6 +76,11 @@ constexpr int kOrderCountdownX = kOrderDotX + kInlineDotSize + kDotGapPx;  // 10
 constexpr int kPrimaryBtnX = 220;
 constexpr int kPrimaryBtnY = 76;
 constexpr int kPrimaryBtnSize = 88;
+constexpr int kPrimaryIconSize = 16;
+constexpr int kPrimaryIconTwoLineY = 12;
+constexpr int kPrimaryLabelTwoLineY = 32;
+constexpr int kPrimaryIconOneLineY = 20;
+constexpr int kPrimaryLabelOneLineY = 44;
 
 constexpr int kSecondaryBtnX = 234;
 constexpr int kSecondaryBtnY = 178;
@@ -153,14 +159,16 @@ void ScreenUi::Init(lv_obj_t* parent, const ScreenUiCallbacks& callbacks, ThemeM
 
     BuildHeader(callbacks);
     BuildLeftCards();
-    BuildRightColumn(callbacks);
+    BuildRightColumn();
 
-    // Persistent paused timers so page transitions never allocate or free lv_timer_t.
+    // Persistent paused timers so page transitions and primary holds never allocate/free lv_timer_t.
     user_pager_timer_ = lv_timer_create(UserPagerTimerCb, PagedTextBlock::kMinPageDurationMs, this);
     lv_timer_pause(user_pager_timer_);
     assistant_pager_timer_ =
         lv_timer_create(AssistantPagerTimerCb, PagedTextBlock::kMinPageDurationMs, this);
     lv_timer_pause(assistant_pager_timer_);
+    primary_hold_timer_ = lv_timer_create(PrimaryHoldTimerCb, kHoldThresholdMs, this);
+    lv_timer_pause(primary_hold_timer_);
 
     lv_obj_move_foreground(status_root_);
     ApplyTheme(theme_mode_);
@@ -175,6 +183,10 @@ void ScreenUi::Deinit() {
     if (assistant_pager_timer_ != nullptr) {
         lv_timer_delete(assistant_pager_timer_);
         assistant_pager_timer_ = nullptr;
+    }
+    if (primary_hold_timer_ != nullptr) {
+        lv_timer_delete(primary_hold_timer_);
+        primary_hold_timer_ = nullptr;
     }
 }
 
@@ -417,7 +429,7 @@ void ScreenUi::BuildLeftCards() {
     lv_obj_remove_flag(order_countdown_label_, LV_OBJ_FLAG_CLICKABLE);
 }
 
-void ScreenUi::BuildRightColumn(const ScreenUiCallbacks& callbacks) {
+void ScreenUi::BuildRightColumn() {
     // Circular primary action button (220, 76, 88, 88), centered vertically at (264, 120).
     primary_btn_ = lv_obj_create(status_root_);
     InitPlainBox(primary_btn_, kPrimaryBtnSize, kPrimaryBtnSize);
@@ -426,22 +438,19 @@ void ScreenUi::BuildRightColumn(const ScreenUiCallbacks& callbacks) {
     lv_obj_set_style_bg_opa(primary_btn_, LV_OPA_COVER, 0);
     lv_obj_add_flag(primary_btn_, LV_OBJ_FLAG_CLICKABLE);
 
+    BuildPrimaryIcons();
+
     primary_label_ = lv_label_create(primary_btn_);
-    lv_label_set_text(primary_label_, "GIỮ ĐỂ\nNÓI");
+    lv_label_set_text(primary_label_, "GỌI\nLILY");
     lv_obj_set_style_text_font(primary_label_, &kViFont20, 0);
     lv_obj_set_style_text_line_space(primary_label_, -4, 0);
     lv_obj_set_style_text_align(primary_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_center(primary_label_);
+    lv_obj_align(primary_label_, LV_ALIGN_TOP_MID, 0, kPrimaryLabelTwoLineY);
     lv_obj_remove_flag(primary_label_, LV_OBJ_FLAG_CLICKABLE);
 
-    if (callbacks.on_primary_event != nullptr) {
-        lv_obj_add_event_cb(primary_btn_, callbacks.on_primary_event, LV_EVENT_PRESSED,
-                            callbacks.primary_user_data);
-        lv_obj_add_event_cb(primary_btn_, callbacks.on_primary_event, LV_EVENT_RELEASED,
-                            callbacks.primary_user_data);
-        lv_obj_add_event_cb(primary_btn_, callbacks.on_primary_event, LV_EVENT_PRESS_LOST,
-                            callbacks.primary_user_data);
-    }
+    lv_obj_add_event_cb(primary_btn_, PrimaryBtnEventCb, LV_EVENT_PRESSED, this);
+    lv_obj_add_event_cb(primary_btn_, PrimaryBtnEventCb, LV_EVENT_RELEASED, this);
+    lv_obj_add_event_cb(primary_btn_, PrimaryBtnEventCb, LV_EVENT_PRESS_LOST, this);
 
     // Single disabled secondary slot (234, 178, 84, 50) matching actions/SPEC.md:14.
     // Non-clickable in spec 019; draws a centered 16x3 horizontal bar ("—") and never "OK" (FR-006).
@@ -456,6 +465,97 @@ void ScreenUi::BuildRightColumn(const ScreenUiCallbacks& callbacks) {
     lv_obj_set_style_radius(secondary_dash_, 1, 0);
     lv_obj_set_style_bg_opa(secondary_dash_, LV_OPA_COVER, 0);
     lv_obj_center(secondary_dash_);
+}
+
+void ScreenUi::BuildPrimaryIcons() {
+    primary_icon_box_ = lv_obj_create(primary_btn_);
+    InitPlainBox(primary_icon_box_, kPrimaryIconSize, kPrimaryIconSize);
+    lv_obj_set_style_bg_opa(primary_icon_box_, LV_OPA_TRANSP, 0);
+    lv_obj_align(primary_icon_box_, LV_ALIGN_TOP_MID, 0, kPrimaryIconTwoLineY);
+
+    // 1. Microphone icon (kMic): capsule + U-cradle + stem + base inside 16x16.
+    mic_capsule_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(mic_capsule_, 6, 9);
+    lv_obj_set_pos(mic_capsule_, 5, 1);
+    lv_obj_set_style_radius(mic_capsule_, 3, 0);
+    lv_obj_set_style_bg_opa(mic_capsule_, LV_OPA_COVER, 0);
+
+    mic_arc_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(mic_arc_, 10, 6);
+    lv_obj_set_pos(mic_arc_, 3, 6);
+    lv_obj_set_style_radius(mic_arc_, 5, 0);
+    lv_obj_set_style_bg_opa(mic_arc_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(mic_arc_, 2, 0);
+    lv_obj_set_style_border_side(
+        mic_arc_, static_cast<lv_border_side_t>(LV_BORDER_SIDE_BOTTOM | LV_BORDER_SIDE_LEFT | LV_BORDER_SIDE_RIGHT),
+        0);
+
+    mic_stem_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(mic_stem_, 2, 3);
+    lv_obj_set_pos(mic_stem_, 7, 12);
+    lv_obj_set_style_bg_opa(mic_stem_, LV_OPA_COVER, 0);
+
+    mic_base_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(mic_base_, 6, 2);
+    lv_obj_set_pos(mic_base_, 5, 14);
+    lv_obj_set_style_radius(mic_base_, 1, 0);
+    lv_obj_set_style_bg_opa(mic_base_, LV_OPA_COVER, 0);
+
+    // 2. Speaker-mute icon (kSpeakerMute): speaker box + horn + crisp 6x6 'X' inside 16x16.
+    spk_body_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(spk_body_, 4, 6);
+    lv_obj_set_pos(spk_body_, 1, 5);
+    lv_obj_set_style_radius(spk_body_, 1, 0);
+    lv_obj_set_style_bg_opa(spk_body_, LV_OPA_COVER, 0);
+
+    spk_cone_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(spk_cone_, 3, 10);
+    lv_obj_set_pos(spk_cone_, 5, 3);
+    lv_obj_set_style_radius(spk_cone_, 1, 0);
+    lv_obj_set_style_bg_opa(spk_cone_, LV_OPA_COVER, 0);
+
+    static constexpr int kSpkXPos[5][2] = {
+        {10, 5}, {14, 5}, {12, 7}, {10, 9}, {14, 9},
+    };
+    for (int i = 0; i < 5; ++i) {
+        spk_x_[i] = lv_obj_create(primary_icon_box_);
+        InitPlainBox(spk_x_[i], 2, 2);
+        lv_obj_set_pos(spk_x_[i], kSpkXPos[i][0], kSpkXPos[i][1]);
+        lv_obj_set_style_bg_opa(spk_x_[i], LV_OPA_COVER, 0);
+    }
+
+    // 3. Retry circular arrow icon (kRetry): ring + cutout gap + clockwise top-right arrowhead.
+    retry_ring_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(retry_ring_, 12, 12);
+    lv_obj_set_pos(retry_ring_, 2, 2);
+    lv_obj_set_style_radius(retry_ring_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(retry_ring_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(retry_ring_, 2, 0);
+    lv_obj_set_style_border_side(retry_ring_, LV_BORDER_SIDE_FULL, 0);
+
+    retry_gap_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(retry_gap_, 5, 5);
+    lv_obj_set_pos(retry_gap_, 9, 1);
+    lv_obj_set_style_bg_opa(retry_gap_, LV_OPA_COVER, 0);
+
+    retry_arrow_h_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(retry_arrow_h_, 5, 2);
+    lv_obj_set_pos(retry_arrow_h_, 9, 5);
+    lv_obj_set_style_bg_opa(retry_arrow_h_, LV_OPA_COVER, 0);
+
+    retry_arrow_v_ = lv_obj_create(primary_icon_box_);
+    InitPlainBox(retry_arrow_v_, 2, 5);
+    lv_obj_set_pos(retry_arrow_v_, 12, 2);
+    lv_obj_set_style_bg_opa(retry_arrow_v_, LV_OPA_COVER, 0);
+
+    // 4. Processing wait dots (kWaitDots): three 4x4 dots centered horizontally inside 16x16.
+    for (int i = 0; i < 3; ++i) {
+        wait_dots_[i] = lv_obj_create(primary_icon_box_);
+        InitPlainBox(wait_dots_[i], 4, 4);
+        lv_obj_set_pos(wait_dots_[i], i * 6, 6);
+        lv_obj_set_style_radius(wait_dots_[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(wait_dots_[i], LV_OPA_COVER, 0);
+    }
 }
 
 void ScreenUi::SetHidden(bool hidden) {
@@ -581,6 +681,27 @@ void ScreenUi::UpdateCountdownOnly(int countdown_remaining, bool countdown_activ
     RenderOrderCard();
 }
 
+void ScreenUi::CancelPrimaryGesture() {
+    if (primary_hold_timer_ != nullptr) {
+        lv_timer_pause(primary_hold_timer_);
+    }
+    primary_gesture_.Reset();
+    if (visual_state_.ptt_pressed) {
+        visual_state_.ptt_pressed = false;
+        RenderPrimaryButton();
+    }
+}
+
+ButtonContextInput ScreenUi::BuildButtonContextInput() const {
+    ButtonContextInput in;
+    in.offline = visual_state_.offline;
+    in.speaking = visual_state_.speaking;
+    in.device_listening = visual_state_.device_listening;
+    in.ptt_pressed = visual_state_.ptt_pressed || primary_gesture_.is_pressed();
+    in.status_state = visual_state_.status_state;
+    return in;
+}
+
 void ScreenUi::RenderUserCard() {
     if (user_text_label_ == nullptr) {
         return;
@@ -615,10 +736,10 @@ void ScreenUi::RenderAssistantCard() {
     }
     const ThemePalette& pal = GetThemePalette(theme_mode_);
     const bool is_asking =
-        !visual_state_.offline && visual_state_.status_state == ScreenSessionState::kAsking;
+        !visual_state_.offline && visual_state_.status_state == SessionUiState::kAsking;
     const bool has_reply = !assistant_pager_.empty();
     const bool use_alt_bg =
-        !visual_state_.offline && visual_state_.status_state != ScreenSessionState::kProcessing &&
+        !visual_state_.offline && visual_state_.status_state != SessionUiState::kProcessing &&
         (has_reply || is_asking);
 
     lv_obj_set_style_bg_color(
@@ -663,9 +784,9 @@ void ScreenUi::RenderOrderCard() {
         return;
     }
     const ThemePalette& pal = GetThemePalette(theme_mode_);
-    const ScreenSessionState st = visual_state_.status_state;
+    const SessionUiState st = visual_state_.status_state;
 
-    if (st == ScreenSessionState::kOpenOrder || st == ScreenSessionState::kAwaitingOk) {
+    if (st == SessionUiState::kOpenOrder || st == SessionUiState::kAwaitingOk) {
         lv_label_set_text(order_primary_label_, "ĐƠN MỞ");
         lv_obj_set_style_text_color(order_primary_label_, lv_color_hex(pal.accent), 0);
 
@@ -695,7 +816,7 @@ void ScreenUi::RenderOrderCard() {
     SetObjVisible(order_dot_, false);
     SetObjVisible(order_countdown_label_, false);
 
-    if (!visual_state_.offline && st == ScreenSessionState::kAsking) {
+    if (!visual_state_.offline && st == SessionUiState::kAsking) {
         lv_label_set_text(order_primary_label_, "CẦN TRẢ LỜI");
         lv_obj_set_style_text_color(order_primary_label_, lv_color_hex(pal.danger), 0);
         return;
@@ -710,38 +831,98 @@ void ScreenUi::RenderPrimaryButton() {
         return;
     }
     const ThemePalette& pal = GetThemePalette(theme_mode_);
-    // Basic US1 rendering; US3 (T030) wires full 6-priority button_context + 16x16 vector icons.
+    const PrimaryButtonSpec spec = ResolvePrimaryButton(BuildButtonContextInput());
+
     uint32_t bg_hex = pal.ptt_idle;
     uint32_t fg_hex = pal.on_accent;
-    const char* label = "GỌI\nLILY";
-
-    if (visual_state_.offline) {
-        bg_hex = pal.ptt_offline;
-        label = "THỬ\nLẠI";
-    } else if (visual_state_.speaking) {
-        bg_hex = pal.danger;
-        label = "BỎ\nQUA";
-    } else if (visual_state_.status_state == ScreenSessionState::kAsking) {
-        bg_hex = visual_state_.ptt_pressed ? pal.ptt_active : pal.ptt_idle;
-        label = "TRẢ\nLỜI";
-    } else if (visual_state_.status_state == ScreenSessionState::kProcessing) {
-        bg_hex = pal.warn;
-        fg_hex = pal.on_warn;
-        label = "XỬ LÝ";
-    } else if (visual_state_.status_state == ScreenSessionState::kListening ||
-               visual_state_.status_state == ScreenSessionState::kOpenOrder ||
-               visual_state_.status_state == ScreenSessionState::kAwaitingOk ||
-               visual_state_.device_listening) {
-        bg_hex = visual_state_.ptt_pressed ? pal.ptt_active : pal.ptt_idle;
-        label = "GIỮ ĐỂ\nNÓI";
-    } else {
-        bg_hex = visual_state_.ptt_pressed ? pal.ptt_active : pal.ptt_idle;
-        label = "GỌI\nLILY";
+    switch (spec.color_role) {
+        case ButtonColorRole::kOffline:
+            bg_hex = pal.ptt_offline;
+            fg_hex = pal.on_accent;
+            break;
+        case ButtonColorRole::kDanger:
+            bg_hex = pal.danger;
+            fg_hex = pal.on_accent;
+            break;
+        case ButtonColorRole::kWarn:
+            bg_hex = pal.warn;
+            fg_hex = pal.on_warn;
+            break;
+        case ButtonColorRole::kActive:
+            bg_hex = pal.ptt_active;
+            fg_hex = pal.on_accent;
+            break;
+        case ButtonColorRole::kIdle:
+        default:
+            bg_hex = pal.ptt_idle;
+            fg_hex = pal.on_accent;
+            break;
     }
+
+    const bool two_line = (std::strchr(spec.label, '\n') != nullptr);
+    lv_obj_align(primary_icon_box_, LV_ALIGN_TOP_MID, 0,
+                 two_line ? kPrimaryIconTwoLineY : kPrimaryIconOneLineY);
+    lv_obj_align(primary_label_, LV_ALIGN_TOP_MID, 0,
+                 two_line ? kPrimaryLabelTwoLineY : kPrimaryLabelOneLineY);
 
     lv_obj_set_style_bg_color(primary_btn_, lv_color_hex(bg_hex), 0);
     lv_obj_set_style_text_color(primary_label_, lv_color_hex(fg_hex), 0);
-    lv_label_set_text(primary_label_, label);
+    lv_label_set_text(primary_label_, spec.label);
+    RenderPrimaryIcon(spec.icon, fg_hex, bg_hex);
+}
+
+void ScreenUi::RenderPrimaryIcon(PrimaryButtonIcon icon, uint32_t fg_hex, uint32_t bg_hex) {
+    if (primary_icon_box_ == nullptr) {
+        return;
+    }
+    const lv_color_t fg = lv_color_hex(fg_hex);
+    const lv_color_t bg = lv_color_hex(bg_hex);
+
+    const bool show_mic = (icon == PrimaryButtonIcon::kMic);
+    SetObjVisible(mic_capsule_, show_mic);
+    SetObjVisible(mic_arc_, show_mic);
+    SetObjVisible(mic_stem_, show_mic);
+    SetObjVisible(mic_base_, show_mic);
+    if (show_mic) {
+        lv_obj_set_style_bg_color(mic_capsule_, fg, 0);
+        lv_obj_set_style_border_color(mic_arc_, fg, 0);
+        lv_obj_set_style_bg_color(mic_stem_, fg, 0);
+        lv_obj_set_style_bg_color(mic_base_, fg, 0);
+    }
+
+    const bool show_spk = (icon == PrimaryButtonIcon::kSpeakerMute);
+    SetObjVisible(spk_body_, show_spk);
+    SetObjVisible(spk_cone_, show_spk);
+    for (lv_obj_t* dot : spk_x_) {
+        SetObjVisible(dot, show_spk);
+        if (show_spk) {
+            lv_obj_set_style_bg_color(dot, fg, 0);
+        }
+    }
+    if (show_spk) {
+        lv_obj_set_style_bg_color(spk_body_, fg, 0);
+        lv_obj_set_style_bg_color(spk_cone_, fg, 0);
+    }
+
+    const bool show_retry = (icon == PrimaryButtonIcon::kRetry);
+    SetObjVisible(retry_ring_, show_retry);
+    SetObjVisible(retry_gap_, show_retry);
+    SetObjVisible(retry_arrow_h_, show_retry);
+    SetObjVisible(retry_arrow_v_, show_retry);
+    if (show_retry) {
+        lv_obj_set_style_border_color(retry_ring_, fg, 0);
+        lv_obj_set_style_bg_color(retry_gap_, bg, 0);
+        lv_obj_set_style_bg_color(retry_arrow_h_, fg, 0);
+        lv_obj_set_style_bg_color(retry_arrow_v_, fg, 0);
+    }
+
+    const bool show_wait = (icon == PrimaryButtonIcon::kWaitDots);
+    for (lv_obj_t* dot : wait_dots_) {
+        SetObjVisible(dot, show_wait);
+        if (show_wait) {
+            lv_obj_set_style_bg_color(dot, fg, 0);
+        }
+    }
 }
 
 void ScreenUi::SyncPagerTimer(PagedTextBlock& pager, lv_timer_t* timer) {
@@ -787,6 +968,104 @@ void ScreenUi::AssistantCardTapCb(lv_event_t* e) {
     if (self->assistant_pager_.OnTap()) {
         self->RenderAssistantCard();
         self->SyncPagerTimer(self->assistant_pager_, self->assistant_pager_timer_);
+    }
+}
+
+void ScreenUi::PrimaryBtnEventCb(lv_event_t* e) {
+    auto* self = static_cast<ScreenUi*>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    if (self->callbacks_.on_primary_raw_event != nullptr) {
+        self->callbacks_.on_primary_raw_event(e);
+    }
+
+    const lv_event_code_t code = lv_event_get_code(e);
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+
+    if (code == LV_EVENT_PRESSED) {
+        const PrimaryButtonSpec spec = ResolvePrimaryButton(self->BuildButtonContextInput());
+        const PrimaryGestureCommand cmd = self->primary_gesture_.OnPress(spec.action, now_ms);
+        switch (cmd) {
+            case PrimaryGestureCommand::kTriggerRetry:
+                if (self->callbacks_.on_primary_retry != nullptr) {
+                    self->callbacks_.on_primary_retry(self->callbacks_.primary_user_data);
+                }
+                break;
+            case PrimaryGestureCommand::kTriggerSkipTts:
+                if (self->callbacks_.on_primary_skip_tts != nullptr) {
+                    self->callbacks_.on_primary_skip_tts(self->callbacks_.primary_user_data);
+                }
+                break;
+            case PrimaryGestureCommand::kArmHoldTimer:
+                self->visual_state_.ptt_pressed = true;
+                self->RenderPrimaryButton();
+                if (self->callbacks_.on_primary_pressed_changed != nullptr) {
+                    self->callbacks_.on_primary_pressed_changed(true, self->callbacks_.primary_user_data);
+                }
+                if (self->primary_hold_timer_ != nullptr) {
+                    lv_timer_set_period(self->primary_hold_timer_, kHoldThresholdMs);
+                    lv_timer_reset(self->primary_hold_timer_);
+                    lv_timer_resume(self->primary_hold_timer_);
+                }
+                break;
+            case PrimaryGestureCommand::kBeginHold:
+                self->visual_state_.ptt_pressed = true;
+                self->RenderPrimaryButton();
+                if (self->callbacks_.on_primary_pressed_changed != nullptr) {
+                    self->callbacks_.on_primary_pressed_changed(true, self->callbacks_.primary_user_data);
+                }
+                if (self->callbacks_.on_primary_hold_start != nullptr) {
+                    self->callbacks_.on_primary_hold_start(spec.action, self->callbacks_.primary_user_data);
+                }
+                break;
+            case PrimaryGestureCommand::kNone:
+            default:
+                break;
+        }
+        return;
+    }
+
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (self->primary_hold_timer_ != nullptr) {
+            lv_timer_pause(self->primary_hold_timer_);
+        }
+        const PrimaryButtonAction action = self->primary_gesture_.active_action();
+        const PrimaryGestureCommand cmd =
+            (code == LV_EVENT_PRESS_LOST) ? self->primary_gesture_.OnPressLost(now_ms)
+                                          : self->primary_gesture_.OnRelease(now_ms);
+        const bool now_pressed = self->primary_gesture_.is_pressed();
+        if (self->visual_state_.ptt_pressed != now_pressed) {
+            self->visual_state_.ptt_pressed = now_pressed;
+            self->RenderPrimaryButton();
+            if (self->callbacks_.on_primary_pressed_changed != nullptr) {
+                self->callbacks_.on_primary_pressed_changed(now_pressed,
+                                                            self->callbacks_.primary_user_data);
+            }
+        }
+        if (cmd == PrimaryGestureCommand::kTriggerTapCall) {
+            if (self->callbacks_.on_primary_tap_call != nullptr) {
+                self->callbacks_.on_primary_tap_call(self->callbacks_.primary_user_data);
+            }
+        } else if (cmd == PrimaryGestureCommand::kEndHold) {
+            if (self->callbacks_.on_primary_hold_end != nullptr) {
+                self->callbacks_.on_primary_hold_end(action, self->callbacks_.primary_user_data);
+            }
+        }
+    }
+}
+
+void ScreenUi::PrimaryHoldTimerCb(lv_timer_t* timer) {
+    auto* self = static_cast<ScreenUi*>(lv_timer_get_user_data(timer));
+    if (self == nullptr) {
+        return;
+    }
+    lv_timer_pause(timer);
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    const PrimaryGestureCommand cmd = self->primary_gesture_.OnHoldTimer(now_ms);
+    if (cmd == PrimaryGestureCommand::kBeginHold && self->callbacks_.on_primary_hold_start != nullptr) {
+        self->callbacks_.on_primary_hold_start(self->primary_gesture_.active_action(),
+                                               self->callbacks_.primary_user_data);
     }
 }
 
