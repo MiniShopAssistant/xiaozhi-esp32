@@ -1,3 +1,4 @@
+#include "text_pager.h"
 #include "theme_palette.h"
 #include "vi_font_metrics.h"
 
@@ -437,6 +438,307 @@ void TestSanitizeForViFont() {
               "70.000\xC4\x91 - c\xE1\xBA\xA3m \xC6\xA1n...");
 }
 
+size_t CountUtf8Codepoints(std::string_view text) {
+    size_t count = 0;
+    for (unsigned char b : text) {
+        if ((b & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t MeasureLineWidthPx(std::string_view line) {
+    uint32_t width = 0;
+    const size_t len = line.size();
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b0 = static_cast<uint8_t>(line[i]);
+        uint32_t cp = 0;
+        size_t seq_len = 1;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < len) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(line[i + 1]) & 0x3Fu);
+            seq_len = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < len) {
+            cp = ((b0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(line[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(line[i + 2]) & 0x3Fu);
+            seq_len = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < len) {
+            cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(line[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(line[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(line[i + 3]) & 0x3Fu);
+            seq_len = 4;
+        }
+        width += ViFont20GlyphAdvance(cp);
+        i += seq_len;
+    }
+    return width;
+}
+
+void VerifyPagedInvariants(const PagedTextBlock& pager, uint16_t max_width_px,
+                           uint8_t max_lines_per_page) {
+    for (const TextPage& page : pager.pages()) {
+        EXPECT_FALSE(page.text.empty());
+        // Never add truncation ellipsis.
+        EXPECT_TRUE(page.text.find("...") == std::string::npos);
+        EXPECT_TRUE(page.text.find("\xE2\x80\xA6") == std::string::npos);
+
+        size_t line_count = 0;
+        size_t start = 0;
+        size_t non_newline_chars = 0;
+        while (true) {
+            const size_t nl = page.text.find('\n', start);
+            const std::string_view line =
+                (nl == std::string::npos) ? std::string_view(page.text).substr(start)
+                                          : std::string_view(page.text).substr(start, nl - start);
+            ++line_count;
+            EXPECT_FALSE(line.empty());
+            EXPECT_TRUE(AllCodepointsInFont20(line));
+            EXPECT_TRUE(MeasureLineWidthPx(line) <= max_width_px);
+            non_newline_chars += CountUtf8Codepoints(line);
+            if (nl == std::string::npos) {
+                break;
+            }
+            start = nl + 1;
+        }
+        EXPECT_TRUE(line_count >= 1 && line_count <= max_lines_per_page);
+        EXPECT_EQ(page.char_count, static_cast<uint16_t>(non_newline_chars));
+        EXPECT_EQ(page.duration_ms, PagedTextBlock::ComputePageDurationMs(page.char_count));
+    }
+}
+
+std::string JoinPagesWithSpaces(const PagedTextBlock& pager) {
+    std::string out;
+    for (const TextPage& page : pager.pages()) {
+        for (char c : page.text) {
+            out.push_back(c == '\n' ? ' ' : c);
+        }
+        out.push_back(' ');
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+void TestPagedTextBlockEmptyAndSinglePage() {
+    PagedTextBlock user_pager(176, 1);
+    EXPECT_EQ(user_pager.state(), PagerState::kEmpty);
+    EXPECT_TRUE(user_pager.empty());
+    EXPECT_EQ(user_pager.page_count(), 0u);
+    EXPECT_FALSE(user_pager.has_multiple_pages());
+    EXPECT_FALSE(user_pager.should_run_timer());
+    EXPECT_TRUE(user_pager.current_page() == nullptr);
+    EXPECT_EQ(user_pager.FormatIndicator(), "");
+
+    // Whitespace-only strings stay kEmpty and hide page indicator.
+    EXPECT_FALSE(user_pager.SetText("   \t\n\xC2\xA0  "));
+    EXPECT_EQ(user_pager.state(), PagerState::kEmpty);
+    EXPECT_FALSE(user_pager.OnTap());
+    EXPECT_FALSE(user_pager.OnTimerTick());
+
+    // Short 1-line text -> kSinglePage, hides "1/1", tap and tick are no-ops.
+    EXPECT_TRUE(user_pager.SetText("hai \xE1\xBB\x95 ch\xE1\xBA\xA3 c\xC3\xA1"));
+    EXPECT_EQ(user_pager.state(), PagerState::kSinglePage);
+    EXPECT_EQ(user_pager.page_count(), 1u);
+    EXPECT_FALSE(user_pager.has_multiple_pages());
+    EXPECT_FALSE(user_pager.should_run_timer());
+    EXPECT_EQ(user_pager.FormatIndicator(), "");
+    EXPECT_FALSE(user_pager.OnTap());
+    EXPECT_FALSE(user_pager.OnTimerTick());
+    VerifyPagedInvariants(user_pager, 176, 1);
+
+    // Clearing returns to kEmpty.
+    EXPECT_TRUE(user_pager.SetText("   "));
+    EXPECT_EQ(user_pager.state(), PagerState::kEmpty);
+    EXPECT_EQ(user_pager.page_count(), 0u);
+}
+
+void TestPagedTextBlockLongVietnameseUserAndAssistant() {
+    // 120+ character Vietnamese sentence for user card (1 line/page, 176 px).
+    const std::string user_text =
+        "Cho anh hai \xE1\xBB\x95 b\xC3\xA1nh m\xC3\xAC ch\xE1\xBA\xA3 c\xC3\xA1 kh\xC3\xB4ng h\xC3\xA0nh, "
+        "m\xE1\xBB\x99t \xE1\xBB\x95 \xE1\xBB\x91p la \xC3\xADt \xE1\xBB\x9Bt, "
+        "th\xC3\xAAm hai ly tr\xC3\xA0 \xC4\x91\xC3\xA1, "
+        "giao t\xE1\xBB\x9Bi t\xC3\xB2" "a Topaz A2 ph\xC3\xB2ng 1205 cho ch\xE1\xBB\x8B Hoa nh\xC3\xA9!";
+    EXPECT_TRUE(CountUtf8Codepoints(user_text) >= 120u);
+
+    PagedTextBlock user_pager(176, 1);
+    EXPECT_TRUE(user_pager.SetText(user_text));
+    EXPECT_EQ(user_pager.state(), PagerState::kAutoRunning);
+    EXPECT_TRUE(user_pager.page_count() >= 5u);
+    EXPECT_EQ(user_pager.current_page_index(), 0u);
+    EXPECT_EQ(user_pager.FormatIndicator(), "1/" + std::to_string(user_pager.page_count()));
+    VerifyPagedInvariants(user_pager, 176, 1);
+    // Word-boundary integrity: rejoining all pages preserves every word and attached punctuation.
+    EXPECT_EQ(JoinPagesWithSpaces(user_pager), user_pager.full_text());
+
+    // 200+ character Vietnamese sentence for assistant card (2 lines/page, 176 px).
+    const std::string assistant_text =
+        "\xC4\x90\xC3\xA3 ghi \xC4\x91\xC6\xA1n giao Topaz A2 ph\xC3\xB2ng 1205: "
+        "hai \xE1\xBB\x95 b\xC3\xA1nh m\xC3\xAC ch\xE1\xBA\xA3 c\xC3\xA1 kh\xC3\xB4ng h\xC3\xA0nh, "
+        "m\xE1\xBB\x99t \xE1\xBB\x95 \xE1\xBB\x91p la \xC3\xADt \xE1\xBB\x9Bt, "
+        "hai ly tr\xC3\xA0 \xC4\x91\xC3\xA1. "
+        "T\xE1\xBB\x95ng ti\xE1\xBB\x81n l\xC3\xA0 95.000\xC4\x91. "
+        "B\xE1\xBA\xA1n ki\xE1\xBB\x83m tra l\xE1\xBA\xA1i s\xE1\xBB\x91 l\xC6\xB0\xE1\xBB\xA3ng v\xC3\xA0 \xC4\x91\xE1\xBB\x8B" "a ch\xE1\xBB\x89 nh\xC3\xA9, "
+        "n\xE1\xBA\xBFu \xC4\x91\xC3\xBAng r\xE1\xBB\x93i th\xC3\xAC n\xC3\xB3i ch\xE1\xBB\x91t \xC4\x91\xC6\xA1n \xE1\xBA\xA1?";
+    EXPECT_TRUE(CountUtf8Codepoints(assistant_text) >= 200u);
+
+    PagedTextBlock assistant_pager(176, 2);
+    EXPECT_TRUE(assistant_pager.SetText(assistant_text));
+    EXPECT_EQ(assistant_pager.state(), PagerState::kAutoRunning);
+    EXPECT_TRUE(assistant_pager.page_count() >= 4u);
+    VerifyPagedInvariants(assistant_pager, 176, 2);
+    EXPECT_EQ(JoinPagesWithSpaces(assistant_pager), assistant_pager.full_text());
+
+    // Punctuation stays attached to the preceding word (no line starts with comma/period/question).
+    for (const TextPage& page : assistant_pager.pages()) {
+        size_t pos = 0;
+        while (true) {
+            const size_t nl = page.text.find('\n', pos);
+            const std::string_view line =
+                (nl == std::string::npos) ? std::string_view(page.text).substr(pos)
+                                          : std::string_view(page.text).substr(pos, nl - pos);
+            EXPECT_FALSE(line.empty());
+            EXPECT_TRUE(line[0] != ',' && line[0] != '.' && line[0] != '?' && line[0] != '!');
+            if (nl == std::string::npos) {
+                break;
+            }
+            pos = nl + 1;
+        }
+    }
+}
+
+void TestPagedTextBlockLongSingleWordAndCap() {
+    // Single unbroken ASCII + Vietnamese word exceeding 176 px must split safely on UTF-8 codepoint boundaries.
+    const std::string long_word =
+        "DONHANG-TOPAZ-A2-1205-\xE1\xBA\xAC\xE1\xBB\x98\xE1\xBB\x86\xE1\xBB\xA2\xE1\xBB\xAC"
+        "\xE1\xBA\xAC\xE1\xBB\x98\xE1\xBB\x86\xE1\xBB\xA2\xE1\xBB\xAC-999999999";
+    EXPECT_TRUE(MeasureLineWidthPx(long_word) > 176u);
+
+    PagedTextBlock pager(176, 1);
+    EXPECT_TRUE(pager.SetText(long_word));
+    EXPECT_TRUE(pager.page_count() >= 2u);
+    VerifyPagedInvariants(pager, 176, 1);
+
+    // Concatenating pages directly (no spaces added) must reconstruct the entire long word.
+    std::string joined;
+    for (const TextPage& p : pager.pages()) {
+        joined.append(p.text);
+    }
+    EXPECT_EQ(joined, long_word);
+
+    // max_input_bytes = 1024 safety cap with 3-byte Vietnamese characters straddling byte 1024.
+    std::string huge;
+    for (int i = 0; i < 450; ++i) {
+        huge.append("\xE1\xBA\xAC");  // 3-byte 'Ậ', 450 * 3 = 1350 bytes > 1024
+    }
+    PagedTextBlock capped_pager(176, 2, 1024);
+    EXPECT_TRUE(capped_pager.SetText(huge));
+    EXPECT_TRUE(capped_pager.full_text().size() <= 1024u);
+    EXPECT_TRUE(AllCodepointsInFont20(capped_pager.full_text()));
+    EXPECT_EQ(capped_pager.full_text().size() % 3u, 0u);
+    VerifyPagedInvariants(capped_pager, 176, 2);
+}
+
+void TestPagedTextBlockDurationFormula() {
+    // clamp(1800, 4000, 900 + 55 * min(char_count, 56))
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(0), 1800u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(10), 1800u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(16), 1800u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(17), 1835u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(30), 2550u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(56), 3980u);
+    EXPECT_EQ(PagedTextBlock::ComputePageDurationMs(80), 3980u);
+}
+
+void TestPagedTextBlockStateMachineAndDedup() {
+    PagedTextBlock pager(176, 1);
+    const std::string text =
+        "Hai \xE1\xBB\x95 b\xC3\xA1nh m\xC3\xAC ch\xE1\xBA\xA3 c\xC3\xA1 kh\xC3\xB4ng h\xC3\xA0nh giao A2 1205";
+    EXPECT_TRUE(pager.SetText(text));
+    const size_t total = pager.page_count();
+    EXPECT_TRUE(total >= 3u);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_EQ(pager.current_page_index(), 0u);
+
+    // Tap while kAutoRunning (even within first 500 ms) pauses on current page.
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.state(), PagerState::kPaused);
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_FALSE(pager.wrapped_to_start());
+    EXPECT_FALSE(pager.should_run_timer());
+
+    // Tap while kPaused (not wrapped, page < last) advances to page 1 and resumes auto-running.
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_EQ(pager.current_page_index(), 1u);
+    EXPECT_TRUE(pager.should_run_timer());
+
+    // Identical SetText (even with extra whitespace) preserves current page and state (no jump).
+    EXPECT_FALSE(pager.SetText("  " + text + "  "));
+    EXPECT_EQ(pager.current_page_index(), 1u);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+
+    // Timer advances through to last page, then stops at kFinishedAtEnd without auto-wrapping.
+    while (pager.current_page_index() + 1 < total) {
+        EXPECT_TRUE(pager.OnTimerTick());
+        EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    }
+    EXPECT_EQ(pager.current_page_index(), total - 1);
+    EXPECT_TRUE(pager.OnTimerTick());
+    EXPECT_EQ(pager.state(), PagerState::kFinishedAtEnd);
+    EXPECT_EQ(pager.current_page_index(), total - 1);
+    EXPECT_FALSE(pager.should_run_timer());
+    // Extra timer tick at kFinishedAtEnd is a no-op (never auto-wraps).
+    EXPECT_FALSE(pager.OnTimerTick());
+    EXPECT_EQ(pager.current_page_index(), total - 1);
+
+    // Tap on kFinishedAtEnd wraps to page 0 in kPaused with wrapped_to_start = true.
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_EQ(pager.state(), PagerState::kPaused);
+    EXPECT_TRUE(pager.wrapped_to_start());
+
+    // Next tap after wrap starts auto-running from page 0 (does NOT skip page 0).
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_FALSE(pager.wrapped_to_start());
+
+    // Also verify pausing directly on the last page, then tapping wraps to 0 (paused), then resumes.
+    while (pager.current_page_index() + 1 < total) {
+        EXPECT_TRUE(pager.OnTimerTick());
+    }
+    EXPECT_EQ(pager.current_page_index(), total - 1);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.state(), PagerState::kPaused);
+    EXPECT_EQ(pager.current_page_index(), total - 1);
+    EXPECT_FALSE(pager.wrapped_to_start());
+
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_EQ(pager.state(), PagerState::kPaused);
+    EXPECT_TRUE(pager.wrapped_to_start());
+
+    EXPECT_TRUE(pager.OnTap());
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_FALSE(pager.wrapped_to_start());
+
+    // New content always resets to page 0 and fresh cycle.
+    EXPECT_TRUE(pager.OnTimerTick());
+    EXPECT_EQ(pager.current_page_index(), 1u);
+    EXPECT_TRUE(pager.SetText(
+        "M\xE1\xBB\x99t \xE1\xBB\x95 \xE1\xBB\x91p la v\xC3\xA0 hai ly c\xC3\xA0 ph\xC3\xAA s\xE1\xBB\xAF" "a \xC4\x91\xC3\xA1 giao A1 0802"));
+    EXPECT_EQ(pager.current_page_index(), 0u);
+    EXPECT_EQ(pager.state(), PagerState::kAutoRunning);
+    EXPECT_FALSE(pager.wrapped_to_start());
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +748,11 @@ int main() {
     TestApplyThemeAction();
     TestViFontMetricsGlyphTable();
     TestSanitizeForViFont();
+    TestPagedTextBlockEmptyAndSinglePage();
+    TestPagedTextBlockLongVietnameseUserAndAssistant();
+    TestPagedTextBlockLongSingleWordAndCap();
+    TestPagedTextBlockDurationFormula();
+    TestPagedTextBlockStateMachineAndDedup();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

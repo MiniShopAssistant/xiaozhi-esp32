@@ -18,9 +18,9 @@
 namespace {
 
 constexpr char kTag[] = "BanBanhMiTools";
-constexpr size_t kMaxScreenTextBytes = 200;
-constexpr size_t kMaxStatusTextChars = 40;
-constexpr size_t kMaxStatusTextBytes = 160;
+constexpr size_t kMaxScreenTextBytes = 640;
+constexpr size_t kMaxStatusTextChars = 200;
+constexpr size_t kMaxStatusTextBytes = 640;
 constexpr int kMaxCountdownSec = 120;
 
 bool IsAllowedStatusState(std::string_view state) {
@@ -96,13 +96,13 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
 
     mcp_server.AddTool(
         "self.screen.show_text",
-        "Display a short UTF-8 message (up to 200 bytes) in the screen chat area. "
+        "Display a UTF-8 message (up to 640 bytes) in the screen chat area. "
         "Pass an empty string to clear the message.",
         PropertyList({Property("text", kPropertyTypeString).SetMaxLength(kMaxScreenTextBytes)}),
         [display](const PropertyList& properties) -> ToolResult {
             const auto& text = properties["text"].value<std::string>();
             if (text.size() > kMaxScreenTextBytes) {
-                return std::unexpected("text exceeds 200 bytes");
+                return std::unexpected("text exceeds 640 bytes");
             }
             if (display == nullptr) {
                 return std::unexpected("display not available");
@@ -124,8 +124,8 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
         "Update the landscape status screen for a voice listening session. "
         "Known state values: listening, processing, open_order, asking, awaiting_ok, closed "
         "(unknown states render as listening). "
-        "text must be UTF-8, up to 40 characters (160 bytes), shown in the heard-text area "
-        "(or reply bubble when state is 'asking'). "
+        "text must be UTF-8, up to 200 characters (640 bytes), shown in the user card "
+        "(or assistant card when state is 'asking'). "
         "Optional countdown_s (0..120, default 0) runs a local 1 s countdown on screen when "
         "state is 'open_order' or 'awaiting_ok'; any new show_status call or state change cancels the timer.",
         PropertyList({Property("state", kPropertyTypeString),
@@ -139,10 +139,10 @@ void RegisterBanBanhMiDeviceTools(Display* display, StatusCallback on_status) {
             }
             const auto& text = properties["text"].value<std::string>();
             if (text.size() > kMaxStatusTextBytes) {
-                return std::unexpected("text exceeds 160 bytes");
+                return std::unexpected("text exceeds 640 bytes");
             }
             if (CountUtf8Chars(text) > kMaxStatusTextChars) {
-                return std::unexpected("text exceeds 40 characters");
+                return std::unexpected("text exceeds 200 characters");
             }
             const int countdown_s = properties["countdown_s"].value<int>();
             if (countdown_s < 0 || countdown_s > kMaxCountdownSec) {
