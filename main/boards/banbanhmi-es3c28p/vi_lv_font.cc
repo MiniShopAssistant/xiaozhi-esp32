@@ -1,6 +1,6 @@
 #include "vi_lv_font.h"
 
-#include "fonts/font_vi.h"
+#include "vi_font_metrics.h"
 
 #include <cstdint>
 
@@ -10,44 +10,34 @@ constexpr uint8_t kOpa4Table[16] = {
     0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255,
 };
 
-int FindGlyphIndex(const vi_font_t* font, uint32_t codepoint) {
-    int lo = 0;
-    int hi = static_cast<int>(font->glyph_count) - 1;
-    while (lo <= hi) {
-        int mid = lo + ((hi - lo) >> 1);
-        uint32_t mid_cp = font->glyphs[mid].codepoint;
-        if (mid_cp == codepoint) {
-            return mid;
-        }
-        if (mid_cp < codepoint) {
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return -1;
-}
+constexpr ViFontId kFontId38 = ViFontId::kVi38;
+constexpr ViFontId kFontId20 = ViFontId::kVi20;
+constexpr ViFontId kFontIdDigits72 = ViFontId::kDigits72;
 
 bool ViGetGlyphDsc(const lv_font_t* font, lv_font_glyph_dsc_t* dsc_out, uint32_t letter,
                    uint32_t /*letter_next*/) {
     if (font == nullptr || font->dsc == nullptr || dsc_out == nullptr) {
         return false;
     }
-    const auto* vi_font = static_cast<const vi_font_t*>(font->dsc);
+    const ViFontId font_id = *static_cast<const ViFontId*>(font->dsc);
     if (letter == '\t') {
         letter = ' ';
     }
-    int idx = FindGlyphIndex(vi_font, letter);
+    const int idx = ViFontFindGlyphIndex(font_id, letter);
     if (idx < 0) {
         return false;
     }
 
-    const vi_glyph_t& g = vi_font->glyphs[idx];
+    ViGlyphMetrics g = {};
+    if (!ViFontGetGlyphByIndex(font_id, static_cast<uint32_t>(idx), &g)) {
+        return false;
+    }
+
     dsc_out->adv_w = g.advance;
     dsc_out->box_w = g.width;
     dsc_out->box_h = g.height;
     dsc_out->ofs_x = g.x_offset;
-    // vi_glyph_t::y_offset is measured downward from the baseline (negative = above baseline).
+    // y_offset is measured downward from the baseline (negative = above baseline).
     // LVGL places letter_coords.y1 = pos->y + (line_height - base_line) - box_h - ofs_y.
     dsc_out->ofs_y =
         static_cast<int16_t>(-static_cast<int16_t>(g.y_offset) - static_cast<int16_t>(g.height));
@@ -63,17 +53,19 @@ const void* ViGetGlyphBitmap(lv_font_glyph_dsc_t* g_dsc, lv_draw_buf_t* draw_buf
         g_dsc->resolved_font->dsc == nullptr) {
         return nullptr;
     }
-    const auto* vi_font = static_cast<const vi_font_t*>(g_dsc->resolved_font->dsc);
-    if (g_dsc->gid.index >= vi_font->glyph_count) {
+    const ViFontId font_id = *static_cast<const ViFontId*>(g_dsc->resolved_font->dsc);
+    ViGlyphMetrics g = {};
+    if (!ViFontGetGlyphByIndex(font_id, g_dsc->gid.index, &g)) {
         return nullptr;
     }
-
-    const vi_glyph_t& g = vi_font->glyphs[g_dsc->gid.index];
     if (g.width == 0 || g.height == 0) {
         return nullptr;
     }
 
-    const uint8_t* src = &vi_font->bitmap[g.data_offset];
+    const uint8_t* src = ViFontGetGlyphBitmap(font_id, g_dsc->gid.index);
+    if (src == nullptr) {
+        return nullptr;
+    }
     if (g_dsc->req_raw_bitmap) {
         return src;
     }
@@ -103,19 +95,20 @@ const void* ViGetGlyphBitmap(lv_font_glyph_dsc_t* g_dsc, lv_draw_buf_t* draw_buf
     return draw_buf;
 }
 
-lv_font_t MakeLvFont(const vi_font_t* vi_font) {
+lv_font_t MakeLvFont(const ViFontId* font_id) {
+    const ViFontHeader header = ViFontGetHeader(*font_id);
     lv_font_t font = {};
     font.get_glyph_dsc = ViGetGlyphDsc;
     font.get_glyph_bitmap = ViGetGlyphBitmap;
     font.release_glyph = nullptr;
-    font.line_height = vi_font->line_height;
-    font.base_line = vi_font->descent;
+    font.line_height = header.line_height;
+    font.base_line = header.descent;
     font.subpx = LV_FONT_SUBPX_NONE;
     font.kerning = LV_FONT_KERNING_NONE;
     font.static_bitmap = 0;
     font.underline_position = 0;
     font.underline_thickness = 0;
-    font.dsc = vi_font;
+    font.dsc = font_id;
     font.fallback = nullptr;
     font.user_data = nullptr;
     return font;
@@ -123,10 +116,6 @@ lv_font_t MakeLvFont(const vi_font_t* vi_font) {
 
 }  // namespace
 
-const lv_font_t kViFont38 = MakeLvFont(&font_vi_38);
-const lv_font_t kViFont20 = MakeLvFont(&font_vi_20);
-const lv_font_t kViFontDigits72 = MakeLvFont(&font_digits_72);
-
-bool ViFont20HasGlyph(uint32_t codepoint) {
-    return FindGlyphIndex(&font_vi_20, codepoint) >= 0;
-}
+const lv_font_t kViFont38 = MakeLvFont(&kFontId38);
+const lv_font_t kViFont20 = MakeLvFont(&kFontId20);
+const lv_font_t kViFontDigits72 = MakeLvFont(&kFontIdDigits72);
