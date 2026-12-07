@@ -34,13 +34,12 @@
 #define DISPLAY_DC_PIN       GPIO_NUM_46
 #define DISPLAY_SPI_CS_PIN   GPIO_NUM_10
 
-// Landscape 320x240 (ILI9341 rotated 90 deg: swap_xy=true, mirror_x=true, mirror_y=false).
-// If the image appears rotated 180 deg on hardware, flip to MIRROR_X=false, MIRROR_Y=true.
+// Landscape 320x240 (ILI9341 rotated 90 deg: swap_xy=true, mirror_x=false, mirror_y=true; verified upright on the real board 2026-12-07).
 // Touch coordinates in banbanhmi_es3c28p.cc derive their axis flags from these macros.
 #define DISPLAY_WIDTH    320
 #define DISPLAY_HEIGHT   240
-#define DISPLAY_MIRROR_X true
-#define DISPLAY_MIRROR_Y false
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y true
 #define DISPLAY_SWAP_XY  true
 
 #define DISPLAY_OFFSET_X 0

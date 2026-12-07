@@ -158,7 +158,8 @@ void TestThemePaletteTokens() {
     EXPECT_EQ(light.danger, 0xA9342Bu);
     EXPECT_EQ(light.ptt_idle, 0x126B60u);
     EXPECT_EQ(light.ptt_active, 0xB83E33u);
-    EXPECT_EQ(light.ptt_offline, 0x778681u);
+    EXPECT_EQ(light.ptt_offline, 0x66736Eu);
+    EXPECT_EQ(light.on_offline, 0xFFFFFFu);
     EXPECT_EQ(light.line, 0xC7D3CCu);
     EXPECT_EQ(light.on_accent, 0xFFFFFFu);
     EXPECT_EQ(light.on_warn, 0xFFFFFFu);
@@ -185,6 +186,7 @@ void TestThemePaletteTokens() {
     EXPECT_EQ(dark.ptt_idle, 0x4AA58Fu);
     EXPECT_EQ(dark.ptt_active, 0xE36D5Fu);
     EXPECT_EQ(dark.ptt_offline, 0x526260u);
+    EXPECT_EQ(dark.on_offline, 0xF2EBDDu);
     EXPECT_EQ(dark.line, 0x526764u);
     EXPECT_EQ(dark.on_accent, 0x10221Fu);
     EXPECT_EQ(dark.on_warn, 0x17251Fu);
@@ -224,6 +226,10 @@ void TestThemePaletteWcagContrast() {
     const double light_warn_cr = WcagContrastRatio(light.on_warn, light.warn);
     EXPECT_TRUE(light_warn_cr >= 4.5);
     EXPECT_NEAR(light_warn_cr, 5.40, 0.02);
+
+    // Offline "THỬ LẠI" label on the offline button (FR-007).
+    EXPECT_TRUE(WcagContrastRatio(light.on_offline, light.ptt_offline) >= 4.5);
+    EXPECT_TRUE(WcagContrastRatio(dark.on_offline, dark.ptt_offline) >= 4.5);
 
     // Dark theme primary pairs >= 4.5:1 (WCAG AA).
     EXPECT_TRUE(WcagContrastRatio(dark.text, dark.bg) >= 4.5);

@@ -35,6 +35,8 @@ struct ThemePalette {
     uint32_t ptt_idle;
     uint32_t ptt_active;
     uint32_t ptt_offline;
+    // Label on the offline button ("THỬ LẠI"), >= 4.5:1 against ptt_offline (FR-007).
+    uint32_t on_offline;
     uint32_t line;
     uint32_t on_accent;
     uint32_t on_warn;

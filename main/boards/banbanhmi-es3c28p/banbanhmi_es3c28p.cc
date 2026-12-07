@@ -147,6 +147,7 @@ public:
     ~Es3c28pDisplay() override {
         DisplayLockGuard lock(this);
         StopCountdownTimer();
+        StopSkipDrain();
         ui_.Deinit();
     }
 
@@ -267,7 +268,12 @@ public:
             countdown_active_ = false;
             countdown_remaining_ = 0;
             ptt_pressed_ = false;
+            // A held push-to-talk turned the mic on; the release that would turn it off never comes now.
+            if (hold_mode_ == HoldMode::kManualPtt) {
+                Application::GetInstance().StopListening();
+            }
             hold_mode_ = HoldMode::kNone;
+            tap_call_pending_ = false;
             ui_.CancelPrimaryGesture();
         }
         ApplyVisualState();
@@ -283,9 +289,22 @@ public:
                                     state == kDeviceStateUpgrading);
         ui_.SetHidden(show_setup_ui);
 
+        // A tap on GỌI LILY waits for the mic to be on before asking the server for a session
+        // (it may first pass through connecting); any other state means the tap did not take.
+        if (tap_call_pending_ && state != kDeviceStateConnecting) {
+            tap_call_pending_ = false;
+            if (state == kDeviceStateListening) {
+                Application::GetInstance().SendMcpMessage(
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/banbanhmi/tap_call\"}");
+            }
+        }
+
         const bool now_speaking = (state == kDeviceStateSpeaking);
         const bool speaking_changed = (now_speaking != speaking_);
         speaking_ = now_speaking;
+        if (!now_speaking) {
+            StopSkipDrain();
+        }
 
         const bool now_listening = (state == kDeviceStateListening);
         if (now_listening) {
@@ -334,11 +353,16 @@ public:
     }
 
     // Overrides Display::SetTheme so callers through Display* update the board theme and NVS
-    // `banbanhmi_ui/screen_theme` without writing duplicate entries to upstream `display/theme` (R2).
+    // `banbanhmi_ui/screen_theme`.
+    // The upstream call MUST run first: LvglDisplay::SetTextFont (assets partition at boot) swaps the
+    // theme font and then calls SetTheme() to rebind every LVGL style to it. Skipping the base left the
+    // screen style on the freed old font, and the first upstream label (Wi-Fi config alert) crashed with
+    // InstrFetchProhibited in lv_font_get_glyph_width -> boot loop (found with JTAG on 2026-12-07).
     void SetTheme(Theme* theme) override {
         if (theme == nullptr) {
             return;
         }
+        SpiLcdDisplay::SetTheme(theme);
         const auto action = ParseThemeAction(theme->name());
         if (!action.has_value()) {
             return;
@@ -355,7 +379,7 @@ public:
             res = ApplyThemeLocked(action);
         }
         if (res.changed) {
-            PersistThemeMode(res.mode);
+            PersistCurrentThemeMode();
         }
         return res.mode;
     }
@@ -383,8 +407,16 @@ private:
         kHandsFreeFlush,
     };
 
+    // After BỎ QUA: drain every 20 ms until the board leaves the speaking state, at most 3 s.
+    static constexpr uint32_t kSkipDrainIntervalMs = 20;
+    static constexpr int kSkipDrainMaxTicks = 150;
+
     ScreenUi ui_;
     lv_timer_t* countdown_timer_ = nullptr;
+    lv_timer_t* skip_drain_timer_ = nullptr;
+    int skip_drain_ticks_ = 0;
+    // GỌI LILY was tapped; send `tap_call` once the device reaches the listening state.
+    bool tap_call_pending_ = false;
     ThemeMode theme_mode_ = ThemeMode::kLight;
     SessionUiState status_state_ = SessionUiState::kClosed;
     int countdown_remaining_ = 0;
@@ -447,6 +479,17 @@ private:
         return res;
     }
 
+    // Writes the theme shown now, not the one captured when the change was made, so a tap and an
+    // MCP `set_theme` close together cannot leave NVS holding the older one.
+    void PersistCurrentThemeMode() {
+        ThemeMode mode = ThemeMode::kLight;
+        {
+            DisplayLockGuard lock(this);
+            mode = theme_mode_;
+        }
+        PersistThemeMode(mode);
+    }
+
     // LVGL callback already runs with the display lock held; schedule NVS write off the LVGL task.
     static void ThemeTapCb(void* user_data) {
         auto* self = static_cast<Es3c28pDisplay*>(user_data);
@@ -455,10 +498,38 @@ private:
         }
         const ThemeApplyResult res = self->ApplyThemeLocked(ThemeAction::kToggle);
         if (res.changed) {
-            const ThemeMode mode = res.mode;
-            ESP_LOGI(TAG, "Screen theme toggled by tap -> %s", ThemeModeToString(mode));
-            Application::GetInstance().Schedule([mode]() { PersistThemeMode(mode); });
+            ESP_LOGI(TAG, "Screen theme toggled by tap -> %s", ThemeModeToString(res.mode));
+            Application::GetInstance().Schedule([self]() { self->PersistCurrentThemeMode(); });
         }
+    }
+
+    // Caller must hold the display lock.
+    void StartSkipDrain() {
+        StopSkipDrain();
+        skip_drain_ticks_ = 0;
+        skip_drain_timer_ = lv_timer_create(SkipDrainTimerCb, kSkipDrainIntervalMs, this);
+    }
+
+    // Caller must hold the display lock.
+    void StopSkipDrain() {
+        if (skip_drain_timer_ != nullptr) {
+            lv_timer_delete(skip_drain_timer_);
+            skip_drain_timer_ = nullptr;
+        }
+    }
+
+    static void SkipDrainTimerCb(lv_timer_t* timer) {
+        auto* self = static_cast<Es3c28pDisplay*>(lv_timer_get_user_data(timer));
+        if (self == nullptr) {
+            return;
+        }
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateSpeaking ||
+            ++self->skip_drain_ticks_ > kSkipDrainMaxTicks) {
+            self->StopSkipDrain();
+            return;
+        }
+        app.GetAudioService().ResetDecoder();
     }
 
     // Caller must hold the display lock.
@@ -503,21 +574,35 @@ private:
         TriggerConnectivityProbeNow();
     }
 
-    static void PrimarySkipTtsCb(void* /*user_data*/) {
+    static void PrimarySkipTtsCb(void* user_data) {
         // Drain local Opus decode queue immediately (<60 ms, SC-004), then enqueue skip_tts before
         // fallback abort onto Application::main_tasks_ FIFO (contracts/device-protocol.md §3.3).
         auto& app = Application::GetInstance();
         app.GetAudioService().ResetDecoder();
         app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/banbanhmi/skip_tts\"}");
         app.Schedule([]() { Application::GetInstance().AbortSpeaking(kAbortReasonNone); });
+        // The board stays in the speaking state until the server's `tts stop`, and audio already in
+        // flight is still queued while speaking: keep draining so it never plays after the skip.
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self != nullptr) {
+            self->StartSkipDrain();
+        }
     }
 
-    static void PrimaryTapCallCb(void* /*user_data*/) {
-        if (IsServerOffline()) {
+    static void PrimaryTapCallCb(void* user_data) {
+        auto* self = static_cast<Es3c28pDisplay*>(user_data);
+        if (self == nullptr || IsServerOffline()) {
             return;
         }
-        // Short tap (<250 ms) on GỌI LILY opens a hands-free listening session (listen start auto, R3).
-        Application::GetInstance().ToggleChatState();
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateIdle) {
+            return;
+        }
+        // Short tap (<250 ms) on GỌI LILY turns the hands-free mic on (listen start auto), then asks the
+        // server for a session with `tap_call` once listening (R3, ADR-0058). The server never opens a
+        // session from `listen start auto` alone: the board also sends it after every TTS reply.
+        self->tap_call_pending_ = true;
+        app.ToggleChatState();
     }
 
     static void PrimaryPressedChangedCb(bool pressed, void* user_data) {

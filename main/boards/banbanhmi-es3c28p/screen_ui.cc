@@ -838,7 +838,7 @@ void ScreenUi::RenderPrimaryButton() {
     switch (spec.color_role) {
         case ButtonColorRole::kOffline:
             bg_hex = pal.ptt_offline;
-            fg_hex = pal.on_accent;
+            fg_hex = pal.on_offline;
             break;
         case ButtonColorRole::kDanger:
             bg_hex = pal.danger;
