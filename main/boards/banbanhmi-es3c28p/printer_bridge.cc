@@ -32,6 +32,7 @@
 
 #include "board.h"
 #include "cjson_utils.h"
+#include "connectivity.h"
 #include "settings.h"
 #include "system_info.h"
 
@@ -639,8 +640,10 @@ void ResetApiClient(std::unique_ptr<Http>& client) {
     }
 }
 
+// `reached` is set when the server answered with any HTTP status (the board's liveness signal, connectivity.h).
 PollStatus PollOnce(NetworkInterface* network, std::unique_ptr<Http>& client,
-                    const ServerConfig& config, PollJob& out_job) {
+                    const ServerConfig& config, PollJob& out_job, bool& reached) {
+    reached = false;
     Http* http = ApiClient(network, client);
     if (http == nullptr) {
         ESP_LOGE(kTag, "poll: failed to create HTTP client");
@@ -674,6 +677,7 @@ PollStatus PollOnce(NetworkInterface* network, std::unique_ptr<Http>& client,
         ESP_LOGW(kTag, "poll: HTTP status read failed");
         return PollStatus::kError;
     }
+    reached = true;
 
     if (*status_code == 204) {
         return PollStatus::kNoWork;  // keep the connection for the next poll
@@ -922,17 +926,9 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
     ESP_LOGI(kTag, "job=%s open+status in %d ms", job.id.c_str(),
              static_cast<int>((esp_timer_get_time() - open_start_us) / 1000));
 
-    // Modem power save adds latency spikes to TCP; keep the radio awake while a label streams out.
-    wifi_ps_type_t saved_ps = WIFI_PS_NONE;
-    const bool ps_saved = esp_wifi_get_ps(&saved_ps) == ESP_OK;
-    if (ps_saved && saved_ps != WIFI_PS_NONE) {
-        esp_wifi_set_ps(WIFI_PS_NONE);
-    }
-    auto restore_ps = [&]() {
-        if (ps_saved && saved_ps != WIFI_PS_NONE) {
-            esp_wifi_set_ps(saved_ps);
-        }
-    };
+    // The board never uses Wi-Fi modem sleep (BanBanhMiEs3c28pBoard::SetPowerSaveLevel), so there is nothing to
+    // switch here. The old save/force-NONE/restore raced with the app's own power-save changes and could put
+    // MAX_MODEM back under a live voice WebSocket.
 
     // Phase 1: download the whole BBP1 stream into RAM, so the printer is never waiting on the network
     // and nothing interleaves with the paced writes of phase 2.
@@ -942,7 +938,6 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
         ESP_LOGW(kTag, "job=%s download failed after %u bytes", job.id.c_str(),
                  static_cast<unsigned>(stream.len));
         ResetApiClient(api_client);
-        restore_ps();
         return finish(false, "download_failed", 0);
     }
     ESP_LOGI(kTag, "job=%s downloaded %u bytes in %d ms", job.id.c_str(),
@@ -954,7 +949,6 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
     if (left < kBbp1HeaderBytes || p[0] != 'B' || p[1] != 'B' || p[2] != 'P' || p[3] != '1' ||
         p[4] != kBbp1Version || p[5] != 0) {
         ESP_LOGW(kTag, "job=%s invalid BBP1 header", job.id.c_str());
-        restore_ps();
         return finish(false, "bad_stream", 0);
     }
     const uint16_t frame_count = ReadLe16(p + 6);
@@ -962,7 +956,6 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
     left -= kBbp1HeaderBytes;
     if (frame_count == 0) {
         ESP_LOGW(kTag, "job=%s empty BBP1 stream", job.id.c_str());
-        restore_ps();
         return finish(false, "bad_stream", 0);
     }
 
@@ -975,14 +968,12 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
             if (rest < kBbp1FrameHeaderBytes) {
                 ESP_LOGW(kTag, "job=%s truncated frame header idx=%u", job.id.c_str(),
                          static_cast<unsigned>(i));
-                restore_ps();
                 return finish(false, "bad_stream", 0);
             }
             const uint16_t len = ReadLe16(q);
             if (len < 1 || len > kMaxFrameBytes || rest < kBbp1FrameHeaderBytes + len) {
                 ESP_LOGW(kTag, "job=%s invalid or truncated frame idx=%u len=%u", job.id.c_str(),
                          static_cast<unsigned>(i), static_cast<unsigned>(len));
-                restore_ps();
                 return finish(false, "bad_stream", 0);
             }
             q += kBbp1FrameHeaderBytes + len;
@@ -1001,7 +992,6 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
         if (!TcpWriteChunked(sock.get(), body, frame_len)) {
             ESP_LOGW(kTag, "job=%s TCP write failed idx=%u errno=%d", job.id.c_str(),
                      static_cast<unsigned>(i), errno);
-            restore_ps();
             return finish(false, "write_failed", total_bytes);
         }
         total_bytes += frame_len;
@@ -1015,7 +1005,7 @@ PrintOutcome ExecutePrintJob(NetworkInterface* network, std::unique_ptr<Http>& a
     }
 
     sock.Close();
-    { restore_ps(); return finish(true, nullptr, total_bytes); }
+    { return finish(true, nullptr, total_bytes); }
 }
 
 PendingResult ExecutePrinterCheck(const PollJob& job) {
@@ -1041,7 +1031,13 @@ PendingResult ExecutePrinterCheck(const PollJob& job) {
     return result;
 }
 
+// Waits up to `ms`, returning early when TriggerConnectivityProbeNow() (the THỬ LẠI button) wakes this task.
+void WaitOrWake(uint32_t ms) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms)); }
+
 void WorkerTaskEntry(void*) {
+    const TaskHandle_t self_task = xTaskGetCurrentTaskHandle();
+    SetConnectivityWaker([self_task]() { xTaskNotifyGive(self_task); });
+
     std::unique_ptr<uint8_t[]> frame_buf(new (std::nothrow) uint8_t[kMaxFrameBytes]);
     if (!frame_buf) {
         ESP_LOGE(kTag, "Failed to allocate 4 KB BBP1 frame buffer");
@@ -1051,18 +1047,33 @@ void WorkerTaskEntry(void*) {
     std::optional<PendingResult> pending_result;
     std::unique_ptr<Http> api_client;  // keep-alive connection for poll + results
 
+    // Read from NVS once and again only after a 401 or a failed poll (flash reads stall both cores' caches;
+    // this loop runs every second). The token and URL change only on activation.
+    std::optional<ServerConfig> cached_config;
+    bool wifi_was_connected = false;
+
     for (;;) {
         if (!WifiManager::GetInstance().IsConnected()) {
             ResetApiClient(api_client);
-            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+            // Before the first connection the board is still booting or in Wi-Fi setup, which has its own screen;
+            // only a later loss of Wi-Fi counts as "offline".
+            if (wifi_was_connected) {
+                ReportServerContact(false);
+            }
+            WaitOrWake(kPollIntervalMs);
             continue;
         }
+        wifi_was_connected = true;
 
-        ServerConfig config;
-        if (!LoadServerConfig(config)) {
-            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
-            continue;
+        if (!cached_config.has_value()) {
+            ServerConfig loaded;
+            if (!LoadServerConfig(loaded)) {
+                WaitOrWake(kPollIntervalMs);
+                continue;
+            }
+            cached_config = std::move(loaded);
         }
+        const ServerConfig& config = *cached_config;
 
         auto* network = Board::GetInstance().GetNetwork();
         if (network == nullptr) {
@@ -1075,31 +1086,38 @@ void WorkerTaskEntry(void*) {
             if (post_status == PostStatus::kOk || post_status == PostStatus::kRejected) {
                 pending_result.reset();
             } else if (post_status == PostStatus::kUnauthorized) {
-                vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+                cached_config.reset();
+                WaitOrWake(kAuthBackoffMs);
                 continue;
             } else {
-                vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+                WaitOrWake(kErrorBackoffMs);
                 continue;
             }
         }
 
         PollJob job;
-        PollStatus poll_status = PollOnce(network, api_client, config, job);
+        bool reached = false;
+        PollStatus poll_status = PollOnce(network, api_client, config, job, reached);
         if (poll_status == PollStatus::kError) {
             // A reused keep-alive connection that the server side already closed fails the request; PollOnce
             // dropped it, so one immediate retry opens a fresh connection instead of waiting out the backoff.
-            poll_status = PollOnce(network, api_client, config, job);
+            poll_status = PollOnce(network, api_client, config, job, reached);
         }
+        ReportServerContact(reached);
         if (poll_status == PollStatus::kNoWork) {
-            vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+            WaitOrWake(kPollIntervalMs);
             continue;
         }
         if (poll_status == PollStatus::kUnauthorized) {
-            vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+            cached_config.reset();
+            WaitOrWake(kAuthBackoffMs);
             continue;
         }
         if (poll_status != PollStatus::kJob) {
-            vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+            if (!reached) {
+                cached_config.reset();
+            }
+            WaitOrWake(kErrorBackoffMs);
             continue;
         }
 
@@ -1138,10 +1156,11 @@ void WorkerTaskEntry(void*) {
         const PostStatus post_status = PostResultWithRetries(network, api_client, config, result);
         if (post_status == PostStatus::kUnauthorized) {
             pending_result = std::move(result);
-            vTaskDelay(pdMS_TO_TICKS(kAuthBackoffMs));
+            cached_config.reset();
+            WaitOrWake(kAuthBackoffMs);
         } else if (post_status == PostStatus::kError) {
             pending_result = std::move(result);
-            vTaskDelay(pdMS_TO_TICKS(kErrorBackoffMs));
+            WaitOrWake(kErrorBackoffMs);
         }
     }
 }

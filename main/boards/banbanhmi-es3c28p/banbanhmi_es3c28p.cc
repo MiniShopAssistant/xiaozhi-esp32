@@ -10,6 +10,7 @@
 #include "led/led.h"
 #include "screen_ui.h"
 #include "settings.h"
+#include "system_info.h"
 #include "theme_palette.h"
 #include "vi_font_metrics.h"
 #include "vi_lv_font.h"
@@ -22,6 +23,7 @@
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_heap_caps.h>
 #include <esp_timer.h>
 
 #include <algorithm>
@@ -36,7 +38,26 @@
 #define TAG "BanBanhMiEs3c28p"
 
 static constexpr float kMicGainDb = 42.0f;
-static constexpr int kSpeakerVolume = 100;
+
+#ifdef CONFIG_BANBANHMI_PERF_DIAG
+// Measurement only (Kconfig BANBANHMI_PERF_DIAG, off in normal builds): every 30 s log the CPU share of each
+// task over a 5 s window and the internal-RAM headroom, to compare firmware changes on the real board.
+static void PerfDiagTask(void*) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(25000));
+        ESP_LOGI("PerfDiag", "internal free=%u min=%u largest=%u | psram free=%u",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(5000));
+    }
+}
+#endif
+// Default speaker volume (%). Applied once per board (marker below), after that the volume set through
+// `self.audio_speaker.set_volume` stays. 100 was far too loud in the shop, especially the Wi-Fi setup prompts.
+static constexpr int kDefaultSpeakerVolume = 50;
+static constexpr const char* kVolumeDefaultMarkerKey = "vol_default_v2";
 
 // Latency probe for `pnpm device:latency` (spec 007 T070, research R11). One line when the finger is lifted
 // and one when the first frame of the spoken answer is written to the speaker; the server joins them
@@ -259,7 +280,7 @@ public:
         ApplyVisualState();
     }
 
-    // Called from the connectivity monitor task: show or clear offline status.
+    // Called from the printer bridge task (connectivity.h reports): show or clear offline status.
     void SetOffline(bool offline) {
         DisplayLockGuard lock(this);
         offline_ = offline;
@@ -308,13 +329,19 @@ public:
 
         const bool now_listening = (state == kDeviceStateListening);
         if (now_listening) {
+            // The LED hook calls this on every VAD edge while listening (application.cc), many times per sentence.
+            // Re-render only when something on screen actually changes.
+            bool changed = !device_listening_ || speaking_changed;
             device_listening_ = true;
             if (!server_status_active_) {
                 StopCountdownTimer();
+                changed = changed || countdown_active_ || status_state_ != SessionUiState::kListening;
                 countdown_active_ = false;
                 status_state_ = SessionUiState::kListening;
             }
-            ApplyVisualState();
+            if (changed) {
+                ApplyVisualState();
+            }
             return;
         }
 
@@ -937,6 +964,16 @@ public:
                 }
             });
         StartConnectivityMonitor([this](bool offline) { display_->SetOffline(offline); });
+#ifdef CONFIG_BANBANHMI_PERF_DIAG
+        xTaskCreate(PerfDiagTask, "perf_diag", 4096, nullptr, 1, nullptr);
+#endif
+    }
+
+    // Mains-powered shop board: never use Wi-Fi modem sleep. Upstream switches to MAX_MODEM (listen interval 10)
+    // whenever the device is idle, which made every idle request wait for the AP's beacon (print polls took
+    // 1-4 s) and added wake latency to the first words after "Lily". Revisit if the board ever runs on battery.
+    void SetPowerSaveLevel(PowerSaveLevel /*level*/) override {
+        WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     }
 
     void StartNetwork() override {
@@ -961,8 +998,16 @@ public:
             AUDIO_I2S_GPIO_DIN, AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, true, true);
         static const bool gain_set = (audio_codec.SetInputGain(kMicGainDb), true);
         (void)gain_set;
-        // Speaker at full volume (stored volume in NVS would otherwise win).
-        static const bool vol_set = (audio_codec.SetOutputVolume(kSpeakerVolume), true);
+        // First boot with this firmware (or after NVS was erased): set the default volume once and remember that,
+        // so a later `set_volume` is kept across reboots instead of being reset to the default every boot.
+        static const bool vol_set = [] {
+            Settings ui_settings("banbanhmi_ui", true);
+            if (ui_settings.GetInt(kVolumeDefaultMarkerKey, 0) == 0) {
+                audio_codec.SetOutputVolume(kDefaultSpeakerVolume);
+                ui_settings.SetInt(kVolumeDefaultMarkerKey, 1);
+            }
+            return true;
+        }();
         (void)vol_set;
         return &audio_codec;
     }

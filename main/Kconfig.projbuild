@@ -1256,6 +1256,9 @@ menu "BanBanhMi ES3C28P"
     config BANBANHMI_TOUCH_TEST
         bool "Touch test mode: log touch coordinates and press/release"
         default n
+    config BANBANHMI_PERF_DIAG
+        bool "Performance diagnostics: log per-task CPU share and internal heap every 30 s"
+        default n
 endmenu
 
 endmenu
